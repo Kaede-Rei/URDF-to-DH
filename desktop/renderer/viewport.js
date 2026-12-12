@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { batchStaticMeshes } from './mesh-batch.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
@@ -71,8 +72,9 @@ async function loadShape(item, getBytes) {
         return url
       })
       // 完整保留 glTF 的场景层级，节点自身可能携带装配旋转
-      shape = (await new GLTFLoader(manager).parseAsync(data, '')).scene
+      const gltf = await new GLTFLoader(manager).parseAsync(data, '')
       const sample = item.filename.startsWith('package://dm_arm_hardware_interface/')
+      shape = sample && !collision && !gltf.animations.length ? batchStaticMeshes(gltf.scene) : gltf.scene
       const seen = new Set()
       shape.traverse(node => {
         if (node.isLight) node.visible = false
@@ -126,6 +128,9 @@ async function loadShape(item, getBytes) {
 
 function setupStage(scene, renderer) {
   renderer.shadowMap.enabled = true
+  // 阴影按灯光与实体位姿更新，相机旋转、平移和缩放共用同一张贴图
+  renderer.shadowMap.autoUpdate = false
+  renderer.shadowMap.needsUpdate = true
   renderer.shadowMap.type = THREE.VSMShadowMap
   renderer.toneMapping = THREE.ACESFilmicToneMapping
   renderer.toneMappingExposure = .82
@@ -271,6 +276,8 @@ export class Viewport {
       })
       renderer.domElement.addEventListener('webglcontextrestored', () => {
         this.contextLost = false
+        renderer.shadowMap.autoUpdate = false
+        renderer.shadowMap.needsUpdate = true
         this.requestRender()
       })
     } catch {
@@ -436,6 +443,7 @@ export class Viewport {
   }
 
   updateParts() {
+    if (this.renderer) this.renderer.shadowMap.needsUpdate = true
     const current = this.pose?.chain.filter(isActive)[this.selected]?.child
     for (const part of this.parts.children) {
       const { visual, link } = part.userData
@@ -563,6 +571,7 @@ export class Viewport {
     this.controls.update()
     this.camera.updateMatrixWorld()
     if (!this.lighting) return
+    this.renderer.shadowMap.needsUpdate = true
     const { ground, grid, key, contact } = this.lighting
     const base = position(this.pose.frames[this.pose.base] || Object.values(this.pose.frames)[0])
     const floor = Math.min(base.z, box.min.z)
