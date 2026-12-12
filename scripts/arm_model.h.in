@@ -1,0 +1,35 @@
+/* Generated URDF kinematics in m and rad */
+#ifndef URDF_ARM_MODEL_H
+#define URDF_ARM_MODEL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ARM_DOF @DOF@
+#define ARM_HAS_TRANSMISSION @MAPPED@
+
+enum arm_status {
+    ARM_OK = 0,
+    ARM_INVALID_ARGUMENT = -1,
+    ARM_OUT_OF_RANGE = -2,
+    ARM_NONFINITE = -3
+};
+
+/* q follows manifest joint_names, out is row-major [R | t] */
+int arm_fk(const float *q, size_t count, float out_3x4[3][4]);
+
+#if ARM_HAS_TRANSMISSION
+/* a and arm_actuator_ids follow actuator_slot, continuous angles are unwrapped */
+extern const uint32_t arm_actuator_ids[ARM_DOF];
+int arm_joint_to_actuator(const float *q, size_t count, float *a);
+int arm_actuator_to_joint(const float *a, size_t count, float *q);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,29 +1,31 @@
 #!/usr/bin/env python3
 """
-URDF 机械臂模型终端工具 v3
+URDF 机械臂模型终端工具
 
-核心能力：
+核心能力
 1. 选择并解析 URDF，选择 base_link 与 tcp_link
 2. 根据关节轴线几何关系自动生成传统 DH 参数
-3. 将传统 DH 自动等价转换为 Craig 改进 DH（MDH）
+3. 将传统 DH 自动等价转换为 Craig 改进 DH
 4. 使用随机关节样本分别执行 URDF FK 与 DH/MDH FK，统计位置和姿态误差
 5. 可选使用数值 IK 对 URDF 与 DH/MDH 后端进行交叉验证
 6. 配置关节—执行器 Transmission 与外部 base/tool 附加变换
-7. 导出一个中文 TXT 报告；报告内包含机读 JSON，可重新加载并与 URDF 比较
+7. 导出带有机读 JSON 的 v3 TXT 报告，回读后复算原始链
+8. 导出标准 DH、Craig MDH 或原生链的 v4 MCU 模型包，内含 C99 源码和验证向量
 
-依赖：
-- numpy：自动 DH 生成与 FK 验证必需
+依赖
+- numpy：模型解析、自动 DH 生成与 FK 验证必需
 - scipy：仅 IK 验证必需
 
-安装：
+安装
     python3 -m venv .venv --prompt urdf_to_dh
     python3 -m pip install numpy scipy
 
-说明：
+说明
 - 本工具不会修改原始 URDF
-- 本工具不会输出 .c/.h
-- DH 建系不唯一；脚本生成的是一组与所选 URDF 串联链运动学等价的参数
-- 自动生成后必须通过 FK 随机采样验证；真机执行器方向仍需低速单关节点动确认
+- 非交互导出示例
+    python3 scripts/urdf_model_tool.py --urdf urdf/dm_arm.urdf --base base_link --tip link_tcp --convention standard --export-mcu arm.zip
+- DH 建系不唯一，脚本生成的是一组与所选 URDF 串联链运动学等价的参数
+- 自动生成后必须通过 FK 随机采样验证，真机执行器方向仍需低速单关节点动确认
 """
 
 from __future__ import annotations
@@ -36,11 +38,12 @@ import os
 import random
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
     import numpy as np
@@ -96,6 +99,8 @@ class UrdfJoint:
     origin_rpy: Vec3 = (0.0, 0.0, 0.0)
     axis: Vec3 = (1.0, 0.0, 0.0)
     limit: JointLimit = field(default_factory=JointLimit)
+    mimic: Optional[Dict[str, Any]] = None
+    mimic_error: Optional[str] = None
 
 
 @dataclass
@@ -104,6 +109,8 @@ class UrdfModel:
     robot_name: str
     links: List[str]
     joints: List[UrdfJoint]
+    source_sha256: str = ""
+    geometry: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -132,6 +139,24 @@ class DhModel:
 
 
 @dataclass
+class NativeEntry:
+    joint_name: str
+    joint_type: str
+    origin: Matrix4
+    axis: Vec3
+    q_min: Optional[float] = None
+    q_max: Optional[float] = None
+
+
+@dataclass
+class NativeModel:
+    entries: List[NativeEntry]
+    model_base_transform: Matrix4
+    model_tool_transform: Matrix4
+    convention: str = "native"
+
+
+@dataclass
 class TransmissionEntry:
     joint_name: str
     joint_index: int
@@ -145,6 +170,8 @@ class TransmissionEntry:
     joint_max: Optional[float] = None
     actuator_min: float = 0.0
     actuator_max: float = TWO_PI
+    actuator_unit: str = "rad"
+    wrap: str = ""
 
 
 @dataclass
@@ -162,6 +189,11 @@ class FkValidationResult:
     rotation_tolerance_rad: float
     passed: bool
     validated_at: str
+    max_position_q: List[float] = field(default_factory=list)
+    max_rotation_q: List[float] = field(default_factory=list)
+    boundary_count: int = 0
+    revision: int = 0
+    source_sha256: str = ""
 
 
 @dataclass
@@ -200,12 +232,17 @@ class Session:
     fk_results: Dict[str, FkValidationResult] = field(default_factory=dict)
     ik_result: Optional[IkValidationResult] = None
     loaded_report_path: Optional[Path] = None
+    revision: int = 0
 
     @property
     def active_joints(self) -> List[UrdfJoint]:
         return [j for j in self.chain if j.joint_type in SUPPORTED_ACTIVE_JOINT_TYPES]
 
     def clear_chain_dependent_config(self) -> None:
+        self.revision += 1
+        self.base_link = self.tcp_link = None
+        self.external_base_transform = identity4()
+        self.external_tool_transform = identity4()
         self.chain.clear()
         self.dh_models.clear()
         self.transmission.clear()
@@ -239,9 +276,25 @@ def identity4() -> Matrix4:
 
 def as_np_matrix(matrix: Matrix4) -> Any:
     npl = require_numpy()
-    array = npl.asarray(matrix, dtype=float)
-    if array.shape != (4, 4):
-        raise ToolError("齐次变换必须为 4x4 矩阵")
+    try:
+        array = npl.asarray(matrix, dtype=float)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ToolError("齐次变换矩阵应为数值矩阵") from exc
+    if array.shape != (4, 4) or not npl.isfinite(array).all():
+        raise ToolError("齐次变换必须为有限的 4x4 矩阵")
+    return array
+
+
+def as_rigid_transform(matrix: Matrix4) -> Any:
+    npl = require_numpy()
+    array = as_np_matrix(matrix)
+    rotation = array[:3, :3]
+    if not npl.allclose(array[3], [0, 0, 0, 1], atol=1e-9, rtol=0):
+        raise ToolError("齐次变换末行应为 0 0 0 1")
+    if not npl.allclose(rotation.T @ rotation, npl.eye(3), atol=1e-9, rtol=0):
+        raise ToolError("旋转矩阵不正交")
+    if npl.linalg.det(rotation) <= 0:
+        raise ToolError("旋转矩阵须为右手系，不能包含反射")
     return array
 
 
@@ -387,8 +440,6 @@ def rotation_error_rad(reference: Any, candidate: Any) -> float:
         ]
     )
     sine = 0.5 * float(np.linalg.norm(skew_vector))  # type: ignore[union-attr]
-    if sine < 1e-14 and cosine > 0.0:
-        return 0.0
     return math.atan2(sine, cosine)
 
 
@@ -458,97 +509,221 @@ def parse_vector(text: Optional[str], default: Vec3, field_name: str) -> Vec3:
     return float(values[0]), float(values[1]), float(values[2])  # type: ignore[arg-type]
 
 
-def parse_urdf(path: Path) -> UrdfModel:
-    if not path.is_file():
-        raise ToolError(f"URDF 文件不存在: {path}")
+def parse_origin(element: ET.Element, name: str) -> Tuple[Vec3, Vec3]:
+    origin = child_by_tag(element, "origin")
+    attr = origin.attrib if origin is not None else {}
+    return (
+        parse_vector(attr.get("xyz"), (0.0, 0.0, 0.0), f"{name}.origin.xyz"),
+        parse_vector(attr.get("rpy"), (0.0, 0.0, 0.0), f"{name}.origin.rpy"),
+    )
+
+
+def parse_material(element: ET.Element) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"material": element.get("name", "")}
+    color = child_by_tag(element, "color")
+    if color is not None:
+        parts = color.get("rgba", "").split()
+        rgba = [parse_float(part, "material.rgba") for part in parts]
+        if len(rgba) != 4 or any(x is None or x < 0 or x > 1 for x in rgba):
+            raise ToolError(f"材质 {result['material']} 的 rgba 应为 4 个 0 至 1 之间的数")
+        result["rgba"] = rgba
+    texture = child_by_tag(element, "texture")
+    if texture is not None:
+        result["texture"] = texture.get("filename", "")
+    return result
+
+
+def parse_geometry(
+    link: ET.Element, materials: Dict[str, Dict[str, Any]]
+) -> Iterable[Dict[str, Any]]:
+    name = link.attrib["name"]
+    for item in link:
+        layer = strip_namespace(item.tag)
+        if layer not in {"visual", "collision"}:
+            continue
+        group = child_by_tag(item, "geometry")
+        if group is None or len(group) != 1:
+            raise ToolError(f"{name}.{layer} 应包含一个 geometry 形状")
+        shape = group[0]
+        kind = strip_namespace(shape.tag)
+        prefix = f"{name}.{layer}.{kind}"
+        record: Dict[str, Any] = {
+            "link": name, "layer": layer, "type": kind, "name": item.get("name", ""),
+            "origin": as_matrix4(rpy_xyz_transform(*parse_origin(item, prefix))),
+            "rgba": None,
+        }
+        material = child_by_tag(item, "material")
+        if material is not None:
+            record.update(materials.get(material.get("name", ""), {}))
+            record.update(parse_material(material))
+        if kind == "mesh":
+            record["filename"] = shape.get("filename", "")
+            record["scale"] = parse_vector(shape.get("scale"), (1.0, 1.0, 1.0), prefix)
+        elif kind == "box":
+            size = parse_vector(shape.get("size"), (0.0, 0.0, 0.0), prefix)
+            if min(size) <= 0:
+                raise ToolError(f"{prefix}.size 应为正数")
+            record["size"] = size
+        elif kind in {"sphere", "cylinder"}:
+            for attr in (["radius"] if kind == "sphere" else ["radius", "length"]):
+                value = parse_float(shape.get(attr), f"{prefix}.{attr}")
+                if value is None or value <= 0:
+                    raise ToolError(f"{prefix}.{attr} 应为正数")
+                record[attr] = value
+        yield record
+
+
+def parse_joint(element: ET.Element) -> UrdfJoint:
+    name = element.get("name", "")
+    kind = element.get("type", "")
+    if not name.strip():
+        raise ToolError("发现缺少 name 的 joint")
+    if kind not in JOINT_TYPE_ZH:
+        raise ToolError(f"关节 {name} 的类型无效: {kind}")
+    parent = child_by_tag(element, "parent")
+    child = child_by_tag(element, "child")
+    if parent is None or child is None or not parent.get("link") or not child.get("link"):
+        raise ToolError(f"关节 {name} 缺少 parent 或 child 的 link")
+    xyz, rpy = parse_origin(element, name)
+    axis_element = child_by_tag(element, "axis")
+    axis = parse_vector(
+        axis_element.get("xyz") if axis_element is not None else None,
+        (1.0, 0.0, 0.0), f"{name}.axis",
+    )
+    if kind in SUPPORTED_ACTIVE_JOINT_TYPES:
+        norm = math.hypot(*axis)
+        if not math.isfinite(norm) or norm <= EPS or norm > math.sqrt(sys.float_info.max):
+            raise ToolError(f"关节 {name} 的 axis 为零或超出数值范围")
+    bound = child_by_tag(element, "limit")
+    limit = JointLimit()
+    if bound is not None:
+        limit = JointLimit(**{
+            key: parse_float(bound.get(key), f"{name}.limit.{key}")
+            for key in ("lower", "upper", "effort", "velocity")
+        })
+        if kind == "continuous":
+            # 部分导出器写入上下限均为零的占位值，连续轴没有位置限位
+            limit.lower = limit.upper = None
+        if limit.lower is not None and limit.upper is not None and limit.lower > limit.upper:
+            raise ToolError(f"关节 {name} 的 limit.lower 大于 upper")
+        if any(x is not None and x < 0 for x in (limit.effort, limit.velocity)):
+            raise ToolError(f"关节 {name} 的 effort 和 velocity 不能为负数")
+    result = UrdfJoint(name, kind, parent.attrib["link"], child.attrib["link"],
+                       xyz, rpy, axis, limit)
+    mimic = child_by_tag(element, "mimic")
+    if mimic is not None:
+        result.mimic = {"joint": mimic.get("joint", "")}
+        for key, default in (("multiplier", "1"), ("offset", "0")):
+            value = parse_float(mimic.get(key, default), f"{name}.mimic.{key}")
+            if value is None:
+                raise ToolError(f"关节 {name} 的 mimic.{key} 为空")
+            result.mimic[key] = value
+    return result
+
+
+def validate_tree(model: UrdfModel) -> None:
+    links = set(model.links)
+    parents: Dict[str, UrdfJoint] = {}
+    by_name: Dict[str, UrdfJoint] = {}
+    for joint in model.joints:
+        if joint.name in by_name:
+            raise ToolError(f"URDF 中存在重复关节 {joint.name}")
+        by_name[joint.name] = joint
+        for link in (joint.parent, joint.child):
+            if link not in links:
+                raise ToolError(f"关节 {joint.name} 引用不存在的 link {link}")
+        if joint.child in parents:
+            raise ToolError(f"link {joint.child} 同时由 {parents[joint.child].name} 和 {joint.name} 连接")
+        parents[joint.child] = joint
+
+    visited = set()
+    for link in model.links:
+        path = set()
+        while link in parents and link not in visited:
+            if link in path:
+                raise ToolError(f"关节 {parents[link].name} 连接的 link {link} 存在环")
+            path.add(link)
+            link = parents[link].parent
+        visited.update(path)
+    roots = root_links(model)
+    if len(roots) != 1:
+        raise ToolError(f"URDF 应只有一个根节点，当前为 {', '.join(roots)}")
+
+    # 从动关系独立于关节树，只隔离受影响的分支
+    checked = set()
+    for joint in model.joints:
+        dependencies: Dict[str, UrdfJoint] = {}
+        current = joint
+        error = None
+        while current.mimic is not None:
+            if current.name in checked:
+                error = current.mimic_error
+                break
+            if current.name in dependencies:
+                error = f"关节 {current.name} 的 mimic 依赖成环"
+                break
+            dependencies[current.name] = current
+            source = current.mimic["joint"]
+            if source not in by_name:
+                error = f"关节 {current.name} 的 mimic 依赖不存在: {source}"
+                break
+            if (current.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES
+                    or by_name[source].joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES):
+                error = f"关节 {current.name} 与 {source} 的 mimic 需要单轴关节"
+                break
+            current = by_name[source]
+        for dependent in dependencies.values():
+            dependent.mimic_error = error
+        checked.update(dependencies)
+
+
+def parse_urdf_bytes(path: Path, data: bytes) -> UrdfModel:
     try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError as exc:
+        root = ET.fromstring(data)
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise ToolError(f"URDF XML 解析失败: {exc}") from exc
     if strip_namespace(root.tag) != "robot":
         raise ToolError("URDF 根节点不是 <robot>")
-
-    links: List[str] = []
-    joints: List[UrdfJoint] = []
+    materials = {
+        item.attrib["name"]: parse_material(item)
+        for item in root if strip_namespace(item.tag) == "material" and item.get("name")
+    }
+    model = UrdfModel(path.resolve(), root.get("name", path.stem), [], [],
+                      hashlib.sha256(data).hexdigest())
+    seen = set()
     for element in root:
         tag = strip_namespace(element.tag)
         if tag == "link":
-            name = element.attrib.get("name")
-            if name:
-                links.append(name)
-            continue
-        if tag != "joint":
-            continue
+            name = element.get("name", "")
+            if not name.strip():
+                raise ToolError("发现缺少 name 的 link")
+            if name in seen:
+                raise ToolError(f"URDF 中存在重复 link {name}")
+            seen.add(name)
+            model.links.append(name)
+            model.geometry.extend(parse_geometry(element, materials))
+        elif tag == "joint":
+            model.joints.append(parse_joint(element))
+    if not model.links or not model.joints:
+        raise ToolError("URDF 至少需要一个 link 和一个 joint")
+    validate_tree(model)
+    return model
 
-        name = element.attrib.get("name")
-        joint_type = element.attrib.get("type", "unknown")
-        if not name:
-            raise ToolError("发现缺少 name 的 joint")
-        parent_element = child_by_tag(element, "parent")
-        child_element = child_by_tag(element, "child")
-        if parent_element is None or child_element is None:
-            raise ToolError(f"关节 {name} 缺少 parent 或 child")
-        parent = parent_element.attrib.get("link", "")
-        child = child_element.attrib.get("link", "")
-        if not parent or not child:
-            raise ToolError(f"关节 {name} 的 parent/child 为空")
 
-        origin_element = child_by_tag(element, "origin")
-        origin_xyz = parse_vector(
-            origin_element.attrib.get("xyz") if origin_element is not None else None,
-            (0.0, 0.0, 0.0),
-            f"{name}.origin.xyz",
-        )
-        origin_rpy = parse_vector(
-            origin_element.attrib.get("rpy") if origin_element is not None else None,
-            (0.0, 0.0, 0.0),
-            f"{name}.origin.rpy",
-        )
-        axis_element = child_by_tag(element, "axis")
-        axis = parse_vector(
-            axis_element.attrib.get("xyz") if axis_element is not None else None,
-            (1.0, 0.0, 0.0),
-            f"{name}.axis",
-        )
-        limit_element = child_by_tag(element, "limit")
-        limit = JointLimit()
-        if limit_element is not None:
-            limit = JointLimit(
-                lower=parse_float(
-                    limit_element.attrib.get("lower"), f"{name}.limit.lower"
-                ),
-                upper=parse_float(
-                    limit_element.attrib.get("upper"), f"{name}.limit.upper"
-                ),
-                effort=parse_float(
-                    limit_element.attrib.get("effort"), f"{name}.limit.effort"
-                ),
-                velocity=parse_float(
-                    limit_element.attrib.get("velocity"), f"{name}.limit.velocity"
-                ),
-            )
-        joints.append(
-            UrdfJoint(
-                name=name,
-                joint_type=joint_type,
-                parent=parent,
-                child=child,
-                origin_xyz=origin_xyz,
-                origin_rpy=origin_rpy,
-                axis=axis,
-                limit=limit,
-            )
-        )
+def parse_urdf(path: Path) -> UrdfModel:
+    try:
+        return parse_urdf_bytes(path, path.read_bytes())
+    except OSError as exc:
+        raise ToolError(f"无法读取 URDF 文件 {path}: {exc}") from exc
 
-    if not links:
-        raise ToolError("URDF 中没有 link")
-    if not joints:
-        raise ToolError("URDF 中没有 joint")
-    if len(links) != len(set(links)):
-        raise ToolError("URDF 中存在重复 link 名称")
-    if len(joints) != len({joint.name for joint in joints}):
-        raise ToolError("URDF 中存在重复 joint 名称")
-    return UrdfModel(path.resolve(), root.attrib.get("name", path.stem), links, joints)
+
+def ensure_source_unchanged(model: UrdfModel) -> None:
+    try:
+        current = sha256_file(model.path)
+    except OSError as exc:
+        raise ToolError(f"无法复核 URDF 源文件，请重新加载: {exc}") from exc
+    if model.source_sha256 != current:
+        raise ToolError("URDF 源文件已经变化，请重新加载并验证")
 
 
 def root_links(model: UrdfModel) -> List[str]:
@@ -571,30 +746,34 @@ def find_joint_chain(
     if base_link == tcp_link:
         raise ToolError("base_link 与 tcp_link 不能相同")
 
-    outgoing: Dict[str, List[UrdfJoint]] = {}
-    for joint in model.joints:
-        outgoing.setdefault(joint.parent, []).append(joint)
-    paths: List[List[UrdfJoint]] = []
+    incoming = {joint.child: joint for joint in model.joints}
+    chain = []
+    link = tcp_link
+    while link != base_link:
+        if len(chain) >= len(incoming) or link not in incoming:
+            raise ToolError(f"无法找到 {base_link} -> {tcp_link} 的关节链")
+        joint = incoming[link]
+        chain.append(joint)
+        link = joint.parent
+    chain.reverse()
+    for joint in chain:
+        if joint.mimic_error:
+            raise ToolError(joint.mimic_error)
+        if joint.mimic is not None:
+            raise ToolError(
+                f"关节 {joint.name} 通过 mimic 依赖 {joint.mimic['joint']}，不能作为独立轴导出"
+            )
+        if joint.joint_type != "fixed" and joint.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES:
+            raise ToolError(f"关节 {joint.name} 为 {joint.joint_type}，不能导出为单轴")
+    return chain
 
-    def dfs(link: str, path: List[UrdfJoint], visited: set[str]) -> None:
-        if link == tcp_link:
-            paths.append(list(path))
-            return
-        if link in visited:
-            return
-        visited.add(link)
-        for joint in outgoing.get(link, []):
-            path.append(joint)
-            dfs(joint.child, path, visited)
-            path.pop()
-        visited.remove(link)
 
-    dfs(base_link, [], set())
-    if not paths:
-        raise ToolError(f"无法找到 {base_link} -> {tcp_link} 的关节链")
-    if len(paths) > 1:
-        raise ToolError("找到多条路径；当前工具只接受唯一串联链")
-    return paths[0]
+def select_chain(session: Session, base_link: str, tcp_link: str) -> None:
+    chain = find_joint_chain(ensure_model(session), base_link, tcp_link)
+    session.clear_chain_dependent_config()
+    session.base_link = base_link
+    session.tcp_link = tcp_link
+    session.chain = chain
 
 
 def urdf_fk(chain: Sequence[UrdfJoint], q_values: Sequence[float]) -> Any:
@@ -655,6 +834,46 @@ def active_axis_records(
     return active, points, axes, zero_tcp
 
 
+def generate_native_model(session: Session) -> NativeModel:
+    """保持各轴在关节局部坐标系中的定义，按路径顺序折叠固定变换"""
+    npl = require_numpy()
+    pending = npl.eye(4)
+    entries: List[NativeEntry] = []
+    for joint in ensure_chain(session):
+        pending = pending @ rpy_xyz_transform(joint.origin_xyz, joint.origin_rpy)
+        if joint.joint_type == "fixed":
+            continue
+        if joint.mimic or joint.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES:
+            raise ToolError(f"关节 {joint.name} 不能作为独立单轴")
+        entries.append(NativeEntry(
+            joint_name=joint.name,
+            joint_type=joint.joint_type,
+            origin=as_matrix4(pending),
+            axis=tuple(normalize_vector(joint.axis).tolist()),
+            q_min=joint.limit.lower,
+            q_max=joint.limit.upper,
+        ))
+        pending = npl.eye(4)
+    if not entries:
+        raise ToolError("当前链没有主动关节")
+    return NativeModel(entries, identity4(), as_matrix4(pending))
+
+
+def native_fk(model: NativeModel, q_values: Sequence[float]) -> Any:
+    if len(q_values) != len(model.entries):
+        raise ToolError(f"原生 FK 输入维度应为 {len(model.entries)}，实际为 {len(q_values)}")
+    t = as_np_matrix(model.model_base_transform)
+    for entry, q in zip(model.entries, q_values):
+        if entry.joint_type == "prismatic":
+            motion = translation_axis_transform(entry.axis, float(q))
+        elif entry.joint_type in {"revolute", "continuous"}:
+            motion = rotation_axis_transform(entry.axis, float(q))
+        else:
+            raise ToolError(f"原生 FK 不支持关节类型 {entry.joint_type}")
+        t = t @ as_np_matrix(entry.origin) @ motion
+    return t @ as_np_matrix(model.model_tool_transform)
+
+
 # ========================= 自动 DH/MDH 生成 =========================
 
 
@@ -671,30 +890,37 @@ def common_normal_frame(
     v = normalize_vector(z_second)
     p = npl.asarray(p_first, dtype=float)
     q = npl.asarray(p_second, dtype=float)
-    dot_uv = float(u @ v)
-
-    if abs(abs(dot_uv) - 1.0) < 1e-9:
-        closest_on_first = p + u * float((q - p) @ u)
-        normal = q - closest_on_first
-        if float(npl.linalg.norm(normal)) <= 1e-9:
-            if fallback_x is not None:
-                normal = npl.asarray(fallback_x, dtype=float) - v * float(
-                    v @ fallback_x
-                )
-            if float(npl.linalg.norm(normal)) <= 1e-9:
-                normal = arbitrary_perpendicular(v)
+    delta = q - p
+    cross = npl.cross(u, v)
+    sine = float(npl.linalg.norm(cross))
+    precision = npl.finfo(float).eps
+    if sine <= 64 * precision:
+        # 平行或反平行时取第二轴的原点，共轴时延用上一帧的横轴
+        normal = delta - u * float(delta @ u)
+        if npl.linalg.norm(normal) <= EPS and fallback_x is not None:
+            normal = npl.asarray(fallback_x, dtype=float) - v * float(v @ fallback_x)
+        if npl.linalg.norm(normal) <= EPS:
+            normal = arbitrary_perpendicular(v)
         return q.copy(), normalize_vector(normal)
 
-    w0 = p - q
-    coefficient = npl.array([[1.0, -dot_uv], [dot_uv, -1.0]], dtype=float)
-    right = npl.array([-float(u @ w0), -float(v @ w0)], dtype=float)
-    s_value, t_value = npl.linalg.solve(coefficient, right)
-    closest_first = p + float(s_value) * u
-    closest_second = q + float(t_value) * v
-    normal = closest_second - closest_first
-    if float(npl.linalg.norm(normal)) <= 1e-9:
-        normal = npl.cross(u, v)
-    return closest_second, normalize_vector(normal)
+    # 直接求两个方向向量组成的 3x2 系统，避免正规方程使条件数平方
+    basis = npl.column_stack((u, -v))
+    try:
+        condition = float(npl.linalg.cond(basis))
+        distance, _, rank, _ = npl.linalg.lstsq(basis, delta, rcond=None)
+    except npl.linalg.LinAlgError as exc:
+        raise ToolError("公法线求解失败，请改用原生链") from exc
+    normal = cross / sine
+    separation = float(delta @ normal)
+    if separation < -EPS:
+        normal = -normal
+    residual = float(npl.linalg.norm(basis @ distance + cross / sine * separation - delta))
+    if (rank < 2 or not npl.isfinite(distance).all() or not math.isfinite(residual)
+            or residual > 1e-7 or condition * precision > 1e-7):
+        raise ToolError(
+            f"公法线病态，条件数 {condition:.3e}，重建残差 {residual:.3e} m，请改用原生链"
+        )
+    return q + distance[1] * v, normal
 
 
 def extract_standard_dh(relative: Any) -> Tuple[float, float, float, float]:
@@ -711,8 +937,10 @@ def extract_standard_dh(relative: Any) -> Tuple[float, float, float, float]:
             + math.cos(theta) * float(relative[1, 3])
         ),
     )
-    if structure_error > 1e-7:
-        raise ToolError(f"DH frame 构造失败，结构残差={structure_error:.3e}")
+    rebuilt = rz(theta) @ tz(d_value) @ tx(a_value) @ rx(alpha)
+    residual = float(require_numpy().abs(rebuilt - relative).max())
+    if not math.isfinite(residual) or max(structure_error, residual) > 1e-7:
+        raise ToolError(f"DH frame 构造失败，重建残差={residual:.3e}")
     return theta, d_value, a_value, alpha
 
 
@@ -726,10 +954,23 @@ def generate_standard_dh(session: Session) -> DhModel:
     frames: List[Optional[Any]] = [None] * (dof + 1)
     previous_x: Optional[Any] = None
 
+    diagnostics = []
     for index in range(1, dof):
-        origin, x_axis = common_normal_frame(
-            points[index - 1], axes[index - 1], points[index], axes[index], previous_x
-        )
+        pair = f"{active[index - 1].name} / {active[index].name}"
+        try:
+            origin, x_axis = common_normal_frame(
+                points[index - 1], axes[index - 1], points[index], axes[index], previous_x
+            )
+        except ToolError as exc:
+            raise ToolError(f"{pair} 建系失败: {exc}") from exc
+        # 远离实际机械臂的 DH 帧会放大单精度舍入误差
+        offset = float(npl.linalg.norm(origin - points[index]))
+        scale = float(npl.linalg.norm(points[index] - points[index - 1]))
+        if offset * math.sqrt(npl.finfo(npl.float32).eps) > max(scale, EPS):
+            diagnostics.append(
+                f"{pair} 近似平行，公法线偏移 {offset:.4g} m，"
+                f"float32 舍入尺度约 {offset * npl.finfo(npl.float32).eps:.3g} m，推荐原生链"
+            )
         frames[index] = make_frame(origin, x_axis, axes[index])
         previous_x = frames[index][:3, 0].copy()
 
@@ -752,7 +993,11 @@ def generate_standard_dh(session: Session) -> DhModel:
         current_frame = frames[index]
         assert previous_frame is not None and current_frame is not None
         relative = invert_transform(previous_frame) @ current_frame
-        theta, d_value, a_value, alpha = extract_standard_dh(relative)
+        try:
+            theta, d_value, a_value, alpha = extract_standard_dh(relative)
+        except ToolError as exc:
+            following = active[index].name if index < dof else session.tcp_link
+            raise ToolError(f"{joint.name} / {following}: {exc}") from exc
         entries.append(
             DhEntry(
                 joint_name=joint.name,
@@ -780,8 +1025,9 @@ def generate_standard_dh(session: Session) -> DhModel:
         source="AUTO_GEOMETRIC",
         generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         note=(
-            "由相邻 URDF 关节轴的公法线自动建立传统 DH frame；"
+            "由相邻 URDF 关节轴的公法线自动建立传统 DH frame，"
             "dh_sign=+1，因为各 DH 关节轴按 URDF axis 正方向建立"
+            + "".join(f"，{message}" for message in diagnostics)
         ),
     )
 
@@ -821,8 +1067,8 @@ def convert_standard_to_modified(standard: DhModel) -> DhModel:
         source="AUTO_FROM_STANDARD_DH",
         generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         note=(
-            "采用 Craig MDH: A_i=Tx(a_{i-1})Rx(alpha_{i-1})Rz(theta_i)Tz(d_i)；"
-            "由已验证的传统 DH 表等价移项得到"
+            "采用 Craig MDH: A_i=Tx(a_{i-1})Rx(alpha_{i-1})Rz(theta_i)Tz(d_i)，"
+            f"由传统 DH 表等价移项得到，{standard.note}"
         ),
     )
 
@@ -879,14 +1125,15 @@ def sampling_bounds(
     for joint in active_joints:
         if joint.joint_type == "continuous":
             low, high = -math.pi, math.pi
-        elif joint.limit.lower is not None and joint.limit.upper is not None:
-            low, high = joint.limit.lower, joint.limit.upper
-        elif joint.joint_type == "prismatic":
-            low, high = -0.1, 0.1
         else:
-            low, high = -math.pi, math.pi
-        if high - low <= EPS:
-            low, high = low - 1e-3, high + 1e-3
+            radius = 0.1 if joint.joint_type == "prismatic" else math.pi
+            low, high = joint.limit.lower, joint.limit.upper
+            if low is None:
+                low = -radius if high is None else min(-radius, high - radius)
+            if high is None:
+                high = max(radius, low + radius)
+        if not math.isfinite(high - low) or high < low:
+            raise ToolError(f"关节 {joint.name} 的限位不能用于采样")
         lower.append(float(low))
         upper.append(float(high))
     return lower, upper
@@ -900,10 +1147,13 @@ def reference_fk(session: Session, q_values: Sequence[float]) -> Any:
     )
 
 
-def model_fk(session: Session, model: DhModel, q_values: Sequence[float]) -> Any:
+def model_fk(
+    session: Session, model: DhModel | NativeModel, q_values: Sequence[float]
+) -> Any:
+    fk = native_fk if isinstance(model, NativeModel) else dh_fk
     return (
         as_np_matrix(session.external_base_transform)
-        @ dh_fk(model, q_values)
+        @ fk(model, q_values)
         @ as_np_matrix(session.external_tool_transform)
     )
 
@@ -916,55 +1166,123 @@ def generate_joint_samples(
     samples: List[List[float]] = []
     zero_or_mid = []
     for low, high in zip(lower, upper):
-        zero_or_mid.append(0.0 if low <= 0.0 <= high else (low + high) * 0.5)
+        zero_or_mid.append(0.0 if low <= 0.0 <= high else low * 0.5 + high * 0.5)
     samples.append(zero_or_mid)
     while len(samples) < sample_count:
         samples.append([rng.uniform(low, high) for low, high in zip(lower, upper)])
     return samples
 
 
+def validation_samples(
+    active_joints: Sequence[UrdfJoint], sample_count: int, seed: int
+) -> List[List[float]]:
+    """原始随机序列不变，另覆盖逐轴两端、全轴极限与交错极限"""
+    if type(sample_count) is not int or sample_count < 1:
+        raise ToolError("FK 样本数必须为正整数")
+    samples = generate_joint_samples(active_joints, sample_count, seed)
+    lower, upper = sampling_bounds(active_joints)
+    boundary = [lower, upper]
+    for bounds in (lower, upper):
+        for index, value in enumerate(bounds):
+            q = samples[0].copy()
+            q[index] = value
+            boundary.append(q)
+    for parity in (0, 1):
+        boundary.append([lo if i % 2 == parity else hi
+                         for i, (lo, hi) in enumerate(zip(lower, upper))])
+    seen = {tuple(samples[0])}
+    for q in boundary:
+        if tuple(q) not in seen:
+            samples.append(q)
+            seen.add(tuple(q))
+    return samples
+
+
+def check_model_geometry(session: Session, model: DhModel | NativeModel) -> None:
+    active = session.active_joints
+    if not active or [(j.name, j.joint_type) for j in active] != [
+        (e.joint_name, e.joint_type) for e in model.entries
+    ]:
+        raise ToolError("模型轴序或类型与当前主动关节链不一致")
+    as_rigid_transform(model.model_base_transform)
+    as_rigid_transform(model.model_tool_transform)
+    if isinstance(model, NativeModel):
+        if model.convention != "native":
+            raise ToolError(f"未知原生约定 {model.convention}")
+        for native in model.entries:
+            as_rigid_transform(native.origin)
+            if len(native.axis) != 3 or not math.isclose(math.hypot(*native.axis), 1.0):
+                raise ToolError(f"关节 {native.joint_name} 的原生轴必须是单位向量")
+        return
+    if model.convention not in {"standard", "modified"}:
+        raise ToolError(f"未知 DH 约定 {model.convention}")
+    for entry in model.entries:
+        numeric = [entry.theta, entry.d, entry.a, entry.alpha, entry.q_offset, entry.dh_sign]
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in numeric):
+            raise ToolError(f"关节 {entry.joint_name} 的 DH 参数应为有限数")
+        if entry.dh_sign not in {-1.0, 1.0}:
+            raise ToolError(f"关节 {entry.joint_name} 的 dh_sign 应为 ±1")
+
+
 def validate_fk_model(
     session: Session,
-    model: DhModel,
+    model: DhModel | NativeModel,
     sample_count: int = 1000,
     seed: int = 20260726,
     position_tolerance_m: float = 1e-7,
     rotation_tolerance_rad: float = 1e-7,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> FkValidationResult:
     ensure_chain(session)
-    if sample_count < 1:
-        raise ToolError("FK 样本数必须大于 0")
-    samples = generate_joint_samples(session.active_joints, sample_count, seed)
+    revision = session.revision
+    session.fk_results.pop(model.convention, None)
+    if not all(math.isfinite(x) and x >= 0 for x in (position_tolerance_m, rotation_tolerance_rad)):
+        raise ToolError("FK 误差阈值须为非负有限数")
+    if cancelled and cancelled():
+        raise ToolError("验证已取消")
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    check_model_geometry(session, model)
+    samples = validation_samples(session.active_joints, sample_count, seed)
     position_errors: List[float] = []
     rotation_errors: List[float] = []
     for q_values in samples:
+        if session.revision != revision or (cancelled and cancelled()):
+            raise ToolError("验证已取消")
         reference = reference_fk(session, q_values)
         candidate = model_fk(session, model, q_values)
-        position_errors.append(float(np.linalg.norm(reference[:3, 3] - candidate[:3, 3])))  # type: ignore[union-attr]
-        rotation_errors.append(rotation_error_rad(reference, candidate))
+        distance = math.dist(reference[:3, 3], candidate[:3, 3])
+        angle = rotation_error_rad(reference, candidate)
+        if not math.isfinite(distance) or not math.isfinite(angle):
+            raise ToolError(f"{model.convention} 正运动学计算出现非有限数")
+        position_errors.append(distance)
+        rotation_errors.append(angle)
 
     max_position = max(position_errors)
     max_rotation = max(rotation_errors)
+    total = len(samples)
     result = FkValidationResult(
         convention=model.convention,
-        sample_count=sample_count,
+        sample_count=total,
         seed=seed,
         max_position_error_m=max_position,
-        mean_position_error_m=sum(position_errors) / len(position_errors),
-        rms_position_error_m=math.sqrt(
-            sum(value * value for value in position_errors) / len(position_errors)
-        ),
+        mean_position_error_m=sum(position_errors) / total,
+        rms_position_error_m=math.hypot(*position_errors) / math.sqrt(total),
         max_rotation_error_rad=max_rotation,
-        mean_rotation_error_rad=sum(rotation_errors) / len(rotation_errors),
-        rms_rotation_error_rad=math.sqrt(
-            sum(value * value for value in rotation_errors) / len(rotation_errors)
-        ),
+        mean_rotation_error_rad=sum(rotation_errors) / total,
+        rms_rotation_error_rad=math.hypot(*rotation_errors) / math.sqrt(total),
         position_tolerance_m=position_tolerance_m,
         rotation_tolerance_rad=rotation_tolerance_rad,
-        passed=max_position <= position_tolerance_m
-        and max_rotation <= rotation_tolerance_rad,
+        passed=max_position <= position_tolerance_m and max_rotation <= rotation_tolerance_rad,
         validated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        max_position_q=samples[position_errors.index(max_position)],
+        max_rotation_q=samples[rotation_errors.index(max_rotation)],
+        boundary_count=total - sample_count,
+        revision=revision,
+        source_sha256=ensure_model(session).source_sha256,
     )
+    if session.revision != revision or (cancelled and cancelled()):
+        raise ToolError("验证已取消")
     session.fk_results[model.convention] = result
     return result
 
@@ -993,23 +1311,31 @@ def solve_numeric_ik(
         npl.asarray(seed_values, dtype=float), lower_array, upper_array
     )
 
-    def residual(q_values: Any) -> Any:
+    # 固定在同一上下限的轴保持原值，避免人为放宽限位
+    free = upper_array > lower_array
+
+    def residual(values: Any) -> Any:
+        q_values = seed_array.copy()
+        q_values[free] = values
         return pose_residual(fk_function(q_values), target)
 
-    solution = least_squares(
-        residual,
-        seed_array,
-        bounds=(lower_array, upper_array),
-        method="trf",
-        max_nfev=max_evaluations,
-        xtol=1e-11,
-        ftol=1e-11,
-        gtol=1e-11,
-    )
-    solved_transform = fk_function(solution.x)
+    solved = seed_array.copy()
+    if free.any():
+        solution = least_squares(
+            residual,
+            seed_array[free],
+            bounds=(lower_array[free], upper_array[free]),
+            method="trf",
+            max_nfev=max_evaluations,
+            xtol=1e-11,
+            ftol=1e-11,
+            gtol=1e-11,
+        )
+        solved[free] = solution.x
+    solved_transform = fk_function(solved)
     position_error = float(npl.linalg.norm(solved_transform[:3, 3] - target[:3, 3]))
     rotation_error = rotation_error_rad(target, solved_transform)
-    return solution.x, position_error, rotation_error
+    return solved, position_error, rotation_error
 
 
 def validate_ik_backends(
@@ -1022,6 +1348,11 @@ def validate_ik_backends(
 ) -> IkValidationResult:
     ensure_chain(session)
     require_scipy()
+    session.ik_result = None
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    if not all(math.isfinite(x) and x >= 0 for x in (position_tolerance_m, rotation_tolerance_rad)):
+        raise ToolError("IK 误差阈值须为非负有限数")
     if sample_count < 1:
         raise ToolError("IK 样本数必须大于 0")
     lower, upper = sampling_bounds(session.active_joints)
@@ -1032,9 +1363,11 @@ def validate_ik_backends(
         "URDF": lambda q: reference_fk(session, q),
     }
     for convention in selected_conventions:
-        model = session.dh_models.get(convention)
+        model = (generate_native_model(session) if convention == "native"
+                 else session.dh_models.get(convention))
         if model is None:
             raise ToolError(f"未找到 {convention} DH 模型")
+        check_model_geometry(session, model)
         backend_functions[convention] = lambda q, current=model: model_fk(
             session, current, q
         )
@@ -1052,9 +1385,12 @@ def validate_ik_backends(
                 min(high, max(low, value + rng.uniform(-0.2, 0.2) * span))
             )
         for name, fk_function in backend_functions.items():
-            _, position_error, rotation_error = solve_numeric_ik(
+            solved, position_error, rotation_error = solve_numeric_ik(
                 fk_function, target, seed_values, lower, upper
             )
+            replay = reference_fk(session, solved)
+            position_error = max(position_error, math.dist(replay[:3, 3], target[:3, 3]))
+            rotation_error = max(rotation_error, rotation_error_rad(target, replay))
             accumulators[name]["position"].append(position_error)
             accumulators[name]["rotation"].append(rotation_error)
             if (
@@ -1087,8 +1423,8 @@ def validate_ik_backends(
         rotation_tolerance_rad=rotation_tolerance_rad,
         backend_results=results,
         note=(
-            "IK 使用同一数值 least-squares 求解器和相近初值；比较的是各模型能否收敛到同一目标位姿。"
-            "机械臂可能存在多解，因此不同后端求得的关节角不要求逐项完全相同"
+            "IK 使用相同的有界最小二乘求解器和初值，"
+            "各解须在求解模型和原始 URDF 上同时满足目标位姿误差要求"
         ),
         validated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
     )
@@ -1169,7 +1505,7 @@ def prompt_choice(
 ) -> int:
     print(title)
     for index, option in enumerate(options, start=1):
-        marker = "（默认）" if default_index == index - 1 else ""
+        marker = " · 默认" if default_index == index - 1 else ""
         print(f"  {index}. {option}{marker}")
     default = default_index + 1 if default_index is not None else None
     return prompt_int("请选择", default, 1, len(options)) - 1
@@ -1226,7 +1562,7 @@ def menu_select_urdf(session: Session) -> None:
     found = discover_files(Path.cwd(), "*.urdf")
     mode = prompt_choice(
         "文件选择方式",
-        [f"从当前目录发现的文件中选择（{len(found)} 个）", "手动输入 URDF 路径"],
+        [f"从当前目录发现的 {len(found)} 个文件中选择", "手动输入 URDF 路径"],
         0 if found else 1,
     )
     if mode == 0 and found:
@@ -1236,11 +1572,7 @@ def menu_select_urdf(session: Session) -> None:
         path = Path(os.path.expanduser(prompt_text("URDF 路径")))
     model = parse_urdf(path)
     session.model = model
-    session.base_link = None
-    session.tcp_link = None
     session.clear_chain_dependent_config()
-    session.external_base_transform = identity4()
-    session.external_tool_transform = identity4()
     print(f"已加载: {model.path}")
     print(f"机器人名称: {model.robot_name}")
     print(f"link 数量: {len(model.links)}，joint 数量: {len(model.joints)}")
@@ -1262,21 +1594,16 @@ def menu_configure_chain(session: Session) -> None:
         try:
             find_joint_chain(model, base_link, link)
             reachable.append(link)
-        except ToolError:
-            continue
+        except ToolError as exc:
+            if link in leaves:
+                print(f"{link} 不可用: {exc}")
     default_tip = session.tcp_link if session.tcp_link in reachable else None
     reachable_leaves = [link for link in leaves if link in reachable]
     if default_tip is None and len(reachable_leaves) == 1:
         default_tip = reachable_leaves[0]
     tcp_link = choose_name("选择 tcp_link", reachable, default_tip)
-    chain = find_joint_chain(model, base_link, tcp_link)
-    session.base_link = base_link
-    session.tcp_link = tcp_link
-    session.chain = chain
-    session.dh_models.clear()
-    session.transmission.clear()
-    session.fk_results.clear()
-    session.ik_result = None
+    select_chain(session, base_link, tcp_link)
+    chain = session.chain
     print(f"已选择链: {base_link} -> {tcp_link}")
     print(f"链中 joint 总数: {len(chain)}，主动自由度: {len(session.active_joints)}")
     for index, joint in enumerate(chain):
@@ -1302,18 +1629,18 @@ def show_chain(session: Session) -> None:
         else:
             print(f"  axis local: {format_vec(joint.axis)}")
             print(f"  axis in base at q=0: {format_vec(axis)}")
-        print("  T_base_to_child_zero:")
+        print("  T_base_to_child_zero")
         print(format_matrix(as_matrix4(transform)))
 
 
 def print_dh_model(model: DhModel) -> None:
-    title = "传统 DH" if model.convention == "standard" else "Craig 改进 DH（MDH）"
+    title = "传统 DH" if model.convention == "standard" else "Craig 改进 DH"
     print_header(title)
     print(f"来源: {model.source}")
     print(f"说明: {model.note}")
-    print("模型 base transform:")
+    print("模型 base transform")
     print(format_matrix(model.model_base_transform))
-    print("模型 tool transform:")
+    print("模型 tool transform")
     print(format_matrix(model.model_tool_transform))
     print(
         "\n序号  joint        theta          d              a              alpha          q_offset       sign"
@@ -1327,12 +1654,14 @@ def print_dh_model(model: DhModel) -> None:
 
 
 def print_fk_result(result: FkValidationResult) -> None:
-    name = "传统 DH" if result.convention == "standard" else "改进 DH（MDH）"
+    name = {"standard": "传统 DH", "modified": "Craig MDH", "native": "原生链"}[result.convention]
     print(f"\n{name} FK 验证: {'通过' if result.passed else '未通过'}")
-    print(f"  样本数: {result.sample_count}，随机种子: {result.seed}")
+    print(f"  样本数: {result.sample_count}，含 {result.boundary_count} 组边界样本，随机种子: {result.seed}")
     print(f"  最大位置误差: {result.max_position_error_m:.6e} m")
+    print(f"  最差位置对应 q = {format_vec(result.max_position_q)}")
     print(f"  平均位置误差: {result.mean_position_error_m:.6e} m")
     print(f"  最大姿态误差: {result.max_rotation_error_rad:.6e} rad")
+    print(f"  最差姿态对应 q = {format_vec(result.max_rotation_q)}")
     print(f"  平均姿态误差: {result.mean_rotation_error_rad:.6e} rad")
     print(
         f"  判定阈值: position <= {result.position_tolerance_m:.3e} m，"
@@ -1345,7 +1674,7 @@ def menu_auto_generate_dh(session: Session) -> None:
     print_header("从 URDF 自动生成 DH/MDH")
     choice = prompt_choice(
         "生成类型",
-        ["同时生成传统 DH 与改进 DH（推荐）", "只生成传统 DH", "只生成改进 DH"],
+        ["同时生成传统 DH 与改进 DH", "只生成传统 DH", "只生成改进 DH"],
         0,
     )
     standard = generate_standard_dh(session)
@@ -1357,6 +1686,7 @@ def menu_auto_generate_dh(session: Session) -> None:
         session.dh_models["modified"] = convert_standard_to_modified(standard)
     else:
         session.dh_models.pop("modified", None)
+    session.revision += 1
     session.fk_results.clear()
     session.ik_result = None
     print("自动生成完成")
@@ -1394,7 +1724,7 @@ def menu_view_or_edit_dh(session: Session) -> None:
     convention = conventions[
         prompt_choice(
             "选择模型",
-            ["传统 DH" if c == "standard" else "改进 DH（MDH）" for c in conventions],
+            ["传统 DH" if c == "standard" else "Craig 改进 DH" for c in conventions],
         )
     ]
     model = session.dh_models[convention]
@@ -1408,10 +1738,13 @@ def menu_view_or_edit_dh(session: Session) -> None:
         choice = prompt_choice("选择关节", options)
         if choice == len(model.entries):
             break
-        edit_dh_entry(model.entries[choice])
+        edited = DhEntry(**asdict(model.entries[choice]))
+        edit_dh_entry(edited)
+        model.entries[choice] = edited
+        session.revision += 1
         model.source = "AUTO_THEN_MANUAL_EDIT"
-        model.note += "；参数已被人工修改"
-        session.fk_results.pop(convention, None)
+        model.note += "，参数已被人工修改"
+        session.fk_results.clear()
         session.ik_result = None
         print_dh_model(model)
 
@@ -1419,14 +1752,15 @@ def menu_view_or_edit_dh(session: Session) -> None:
 def run_fk_validation(
     session: Session, conventions: Sequence[str], sample_count: int
 ) -> None:
-    print_header("URDF FK 与 DH/MDH FK 精度比较")
+    print_header("各模型与 URDF 的正运动学精度比较")
     seed = prompt_int("随机种子", 20260726, 0)
     position_tolerance = float(prompt_float("最大允许位置误差（m）", 1e-7))
     rotation_tolerance = float(prompt_float("最大允许姿态误差（rad）", 1e-7))
     for convention in conventions:
-        model = session.dh_models.get(convention)
+        model = (generate_native_model(session) if convention == "native"
+                 else session.dh_models.get(convention))
         if model is None:
-            continue
+            raise ToolError(f"未找到 {convention} 模型")
         result = validate_fk_model(
             session,
             model,
@@ -1458,20 +1792,18 @@ def print_ik_result(result: IkValidationResult) -> None:
 
 def menu_validate_current(session: Session) -> None:
     ensure_chain(session)
-    if not session.dh_models:
-        if prompt_yes_no("当前没有 DH/MDH，是否先自动生成", True):
-            menu_auto_generate_dh(session)
-            return
-        raise ToolError("没有可验证的 DH/MDH")
+    if not session.dh_models and prompt_yes_no("是否先自动生成 DH/MDH，选择否可单独验证原生链", True):
+        menu_auto_generate_dh(session)
+        return
     mode = prompt_choice("验证内容", ["只验证 FK", "验证 FK + 数值 IK"], 0)
-    conventions = list(session.dh_models)
-    model_choice = prompt_choice(
-        "选择模型",
-        ["验证当前全部 DH/MDH"]
-        + ["传统 DH" if c == "standard" else "改进 DH（MDH）" for c in conventions],
-        0,
-    )
-    selected = conventions if model_choice == 0 else [conventions[model_choice - 1]]
+    selected = [*session.dh_models, "native"]
+    if len(selected) > 1:
+        names = {"standard": "传统 DH", "modified": "Craig MDH", "native": "原生链"}
+        choice = prompt_choice(
+            "选择模型", ["验证当前全部模型"] + [names[c] for c in selected], 0
+        )
+        if choice > 0:
+            selected = [selected[choice - 1]]
     sample_count = prompt_int("FK 随机样本数", 1000, 1, 100000)
     run_fk_validation(session, selected, sample_count)
     if mode == 1:
@@ -1491,6 +1823,15 @@ def menu_validate_current(session: Session) -> None:
 
 
 # ========================= Transmission 与附加变换 =========================
+
+
+def mcu_module() -> Any:
+    # 延迟导入，让终端、包入口和本地服务使用同一套模型类型与异常
+    if __package__:
+        from . import mcu_export
+    else:
+        import mcu_export
+    return mcu_export
 
 
 def default_transmission(active_joints: Sequence[UrdfJoint]) -> List[TransmissionEntry]:
@@ -1522,16 +1863,27 @@ def prompt_transmission_direction(entry: TransmissionEntry) -> None:
         print("direction 只能为 +1 或 -1")
 
 
-def edit_transmission(entry: TransmissionEntry, max_slot: int) -> None:
+def edit_transmission(
+    entry: TransmissionEntry, max_slot: int, joint_type: str = "revolute"
+) -> None:
     entry.actuator_slot = prompt_int(
         "执行器槽位 actuator_slot", entry.actuator_slot, 0, max_slot
     )
     entry.actuator_id = prompt_int(
-        "执行器通信 ID actuator_id", entry.actuator_id, 0, 254
+        "执行器通信 ID actuator_id", entry.actuator_id, 0, 0xffffffff
     )
+    if joint_type == "prismatic":
+        choice = prompt_choice("执行器位置单位", ["rad", "m"], int(entry.actuator_unit == "m"))
+        entry.actuator_unit = ("rad", "m")[choice]
+    else:
+        entry.actuator_unit = "rad"
+    entry.wrap = ""
+    if joint_type == "continuous" and prompt_yes_no("确认执行器使用累计多圈位置", False):
+        entry.wrap = "unwrapped"
+    print(f"关节单位 {'m' if joint_type == 'prismatic' else 'rad'}，执行器单位 {entry.actuator_unit}")
     prompt_transmission_direction(entry)
     while True:
-        reduction = float(prompt_float("减速比 reduction（>0）", entry.reduction))
+        reduction = float(prompt_float("执行器每单位关节量的正比例 reduction", entry.reduction))
         if reduction > 0.0:
             entry.reduction = reduction
             break
@@ -1557,7 +1909,7 @@ def show_transmission(session: Session) -> None:
     print_header("当前关节—执行器映射 Transmission")
     print(
         "序号  joint       slot  actuator_id  direction  reduction  "
-        "joint_zero  actuator_zero"
+        "joint_zero  actuator_zero  unit  wrap"
     )
     print("-" * 88)
     for entry in session.transmission:
@@ -1569,7 +1921,11 @@ def show_transmission(session: Session) -> None:
             f"{entry.direction:>9.0f}  "
             f"{entry.reduction:>9.6g}  "
             f"{entry.joint_zero:>10.6g}  "
-            f"{entry.actuator_zero:>13.6g}"
+            f"{entry.actuator_zero:>13.6g}  {entry.actuator_unit}  {entry.wrap}"
+        )
+        print(
+            f"      关节工作区间 {entry.joint_min} 至 {entry.joint_max}，"
+            f"执行器范围 {entry.actuator_min} 至 {entry.actuator_max}"
         )
     print("\ndirection = +1：执行器读数增大时，URDF q_joint 增大")
     print("direction = -1：执行器读数增大时，URDF q_joint 减小")
@@ -1592,7 +1948,7 @@ def menu_transmission_direction_only(session: Session) -> None:
             prompt_transmission_direction(session.transmission[choice])
         elif choice == count:
             for entry in session.transmission:
-                print(f"\n--- {entry.joint_name} ---")
+                print(f"\n关节 {entry.joint_name}")
                 prompt_transmission_direction(entry)
         elif choice == count + 1:
             show_transmission(session)
@@ -1609,12 +1965,11 @@ def menu_transmission_full(session: Session) -> None:
         ] + ["逐关节批量完整配置", "查看当前映射", "返回"]
         choice = prompt_choice("选择完整配置项目", options)
         count = len(session.transmission)
-        if choice < count:
-            edit_transmission(session.transmission[choice], count - 1)
-        elif choice == count:
-            for entry in session.transmission:
-                print(f"\n--- {entry.joint_name} ---")
-                edit_transmission(entry, count - 1)
+        if choice <= count:
+            for index in (range(count) if choice == count else [choice]):
+                entry = session.transmission[index]
+                print(f"\n关节 {entry.joint_name}")
+                edit_transmission(entry, count - 1, session.active_joints[index].joint_type)
         elif choice == count + 1:
             show_transmission(session)
         else:
@@ -1631,7 +1986,7 @@ def menu_transmission(session: Session) -> None:
 
     print_header("配置关节—执行器映射 Transmission")
     print("direction 无法仅凭 URDF 确认，必须结合真机低速点动或外部测量")
-    print("只需要修正电机安装正反方向时，可直接进入‘仅配置 direction’")
+    print("只需要修正电机安装正反方向时，可直接进入方向配置")
 
     while True:
         choice = prompt_choice(
@@ -1654,7 +2009,7 @@ def menu_transmission(session: Session) -> None:
         elif choice == 3:
             if prompt_yes_no("确认恢复默认映射", False):
                 session.transmission = default_transmission(active)
-                print("已恢复默认映射；direction 全部为 +1")
+                print("已恢复默认映射，direction 全部为 +1")
         else:
             break
 
@@ -1693,7 +2048,7 @@ def prompt_transform(name: str, current: Matrix4) -> Matrix4:
                     continue
                 matrix.append(row)
                 break
-        as_np_matrix(matrix)
+        as_rigid_transform(matrix)
         return matrix
     if mode == 2:
         return identity4()
@@ -1703,13 +2058,12 @@ def prompt_transform(name: str, current: Matrix4) -> Matrix4:
 def menu_external_transforms(session: Session) -> None:
     ensure_chain(session)
     print_header("配置链外附加 base/tool transform")
-    print("这些矩阵位于 URDF 选链之外；自动 DH 自己还会生成 model_base/model_tool")
-    session.external_base_transform = prompt_transform(
-        "外部 base transform", session.external_base_transform
-    )
-    session.external_tool_transform = prompt_transform(
-        "外部 tool transform", session.external_tool_transform
-    )
+    print("这些矩阵位于 URDF 选链之外，自动 DH 自己还会生成 model_base/model_tool")
+    base = prompt_transform("外部 base transform", session.external_base_transform)
+    tool = prompt_transform("外部 tool transform", session.external_tool_transform)
+    session.external_base_transform = base
+    session.external_tool_transform = tool
+    session.revision += 1
     session.fk_results.clear()
     session.ik_result = None
 
@@ -1747,32 +2101,24 @@ def validate_session(session: Session) -> List[str]:
                         f"关节 {joint.name} 的 {field_name}={value:.8g} rad 异常，可能误填 degree"
                     )
 
+    for label, transform in (("基座", session.external_base_transform),
+                             ("工具", session.external_tool_transform)):
+        try:
+            as_rigid_transform(transform)
+        except ToolError as exc:
+            errors.append(f"外部{label}变换无效: {exc}")
     if not session.dh_models and active_names:
         warnings.append("尚未自动生成 DH/MDH")
     for convention, model in session.dh_models.items():
-        if [entry.joint_name for entry in model.entries] != active_names:
-            errors.append(f"{convention} DH 表与当前主动关节链不一致")
         try:
-            as_np_matrix(model.model_base_transform)
-            as_np_matrix(model.model_tool_transform)
+            if model.convention != convention:
+                raise ToolError("约定与模型标识不一致")
+            check_model_geometry(session, model)
         except ToolError as exc:
-            errors.append(f"{convention} DH 模型矩阵无效: {exc}")
-        for entry in model.entries:
-            numeric = [
-                entry.theta,
-                entry.d,
-                entry.a,
-                entry.alpha,
-                entry.q_offset,
-                entry.dh_sign,
-            ]
-            if not all(math.isfinite(value) for value in numeric):
-                errors.append(f"{convention} DH 的 {entry.joint_name} 存在非有限数")
-            if entry.dh_sign not in {-1.0, 1.0}:
-                errors.append(f"{convention} DH 的 {entry.joint_name} dh_sign 非 ±1")
+            errors.append(f"{convention} 模型无效: {exc}")
         result = session.fk_results.get(convention)
-        if result is None:
-            warnings.append(f"{convention} DH 尚未执行随机 FK 精度验证")
+        if result is None or result.revision != session.revision:
+            warnings.append(f"{convention} DH 尚未执行当前版本的 FK 精度验证")
         elif not result.passed:
             errors.append(
                 f"{convention} DH FK 验证未通过：最大位置误差={result.max_position_error_m:.3e} m，"
@@ -1781,20 +2127,10 @@ def validate_session(session: Session) -> List[str]:
 
     if not session.transmission and active_names:
         warnings.append(
-            "尚未配置关节—执行器映射；该项不影响 DH 精度验证，但不能直接控制真机"
+            "尚未配置关节—执行器映射，该项不影响 DH 精度验证，但不能直接控制真机"
         )
     if session.transmission:
-        ids = [entry.actuator_id for entry in session.transmission]
-        slots = [entry.actuator_slot for entry in session.transmission]
-        if len(ids) != len(set(ids)):
-            errors.append("Transmission 存在重复 actuator_id")
-        if sorted(slots) != list(range(len(slots))):
-            errors.append("actuator_slot 必须覆盖 0..DOF-1 且不能重复")
-        for entry in session.transmission:
-            if entry.direction not in {-1.0, 1.0}:
-                errors.append(f"{entry.joint_name} direction 非 ±1")
-            if entry.reduction <= 0.0:
-                errors.append(f"{entry.joint_name} reduction 必须大于 0")
+        errors.extend(mcu_module().transmission_errors(session))
 
     return [f"{ERROR_PREFIX} {value}" for value in errors] + [
         f"{WARNING_PREFIX} {value}" for value in warnings
@@ -1829,10 +2165,18 @@ def sha256_file(path: Path) -> str:
 def session_to_payload(session: Session) -> Dict[str, Any]:
     model = ensure_model(session)
     ensure_chain(session)
+    ensure_source_unchanged(model)
+    # 保留 v3 旧版映射字段，特殊单位和累计多圈模式仅供能识别扩展的读者使用
+    mapping = [asdict(entry) for entry in session.transmission]
+    extended = any(entry.actuator_unit != "rad" or entry.wrap for entry in session.transmission)
+    if not extended:
+        for row in mapping:
+            row.pop("actuator_unit")
+            row.pop("wrap")
     return {
         "report_version": 3,
         "source_urdf": str(model.path),
-        "source_sha256": sha256_file(model.path),
+        "source_sha256": model.source_sha256,
         "robot_name": model.robot_name,
         "base_link": session.base_link,
         "tcp_link": session.tcp_link,
@@ -1850,7 +2194,9 @@ def session_to_payload(session: Session) -> Dict[str, Any]:
             }
             for convention, dh_model in session.dh_models.items()
         },
-        "transmission": [asdict(entry) for entry in session.transmission],
+        "joint_limits": {joint.name: asdict(joint.limit) for joint in session.active_joints},
+        "transmission": [] if extended else mapping,
+        **({"transmission_extended": mapping} if extended else {}),
         "fk_results": {key: asdict(value) for key, value in session.fk_results.items()},
         "ik_result": (
             asdict(session.ik_result) if session.ik_result is not None else None
@@ -1870,11 +2216,11 @@ def build_report(session: Session) -> str:
         f"生成时间(generated_at) = {datetime.now().astimezone().isoformat(timespec='seconds')}"
     )
     add(f"源 URDF 路径(source_urdf) = {model.path}")
-    add(f"源文件 SHA-256(source_sha256) = {sha256_file(model.path)}")
+    add(f"源文件 SHA-256(source_sha256) = {model.source_sha256}")
     add(f"机器人名称(robot_name) = {model.robot_name}")
     add(f"基座 link(base_link) = {session.base_link}")
     add(f"末端 link(tcp_link) = {session.tcp_link}")
-    add(f"串联链 joint 总数 = {len(session.chain)}（包含 fixed joint）")
+    add(f"串联链 joint 总数（包含 fixed joint） = {len(session.chain)}")
     add(f"主动自由度 DOF = {len(session.active_joints)}")
     add("")
     add("[坐标语义]")
@@ -1911,6 +2257,9 @@ def build_report(session: Session) -> str:
             )
         else:
             add("  limit = 不适用")
+        if axis is not None:
+            add(f"  velocity = {format_float(joint.limit.velocity)}")
+            add(f"  effort = {format_float(joint.limit.effort)}")
         add("  T_base_to_child_zero =")
         add(format_matrix(as_matrix4(transform)))
     add("")
@@ -1923,7 +2272,7 @@ def build_report(session: Session) -> str:
     add("")
 
     for convention in ("standard", "modified"):
-        title = "传统 DH" if convention == "standard" else "Craig 改进 DH（MDH）"
+        title = "传统 DH" if convention == "standard" else "Craig 改进 DH"
         add(f"[{title}]")
         dh_model = session.dh_models.get(convention)
         if dh_model is None:
@@ -1953,6 +2302,9 @@ def build_report(session: Session) -> str:
         else:
             add(f"FK 验证状态 = {'通过' if fk_result.passed else '未通过'}")
             add(f"FK 样本数 = {fk_result.sample_count}")
+            add(f"其中边界样本数 = {fk_result.boundary_count}")
+            add(f"最差位置对应 q = {format_vec(fk_result.max_position_q)}")
+            add(f"最差姿态对应 q = {format_vec(fk_result.max_rotation_q)}")
             add(f"最大位置误差 = {fk_result.max_position_error_m:.12e} m")
             add(f"平均位置误差 = {fk_result.mean_position_error_m:.12e} m")
             add(f"最大姿态误差 = {fk_result.max_rotation_error_rad:.12e} rad")
@@ -1978,7 +2330,7 @@ def build_report(session: Session) -> str:
         add("配置状态 = 未配置")
     else:
         add(
-            "列 = joint_index, joint_name, actuator_slot, actuator_id, direction, reduction, joint_zero, actuator_zero, joint_min, joint_max, actuator_min, actuator_max"
+            "列 = joint_index, joint_name, actuator_slot, actuator_id, direction, reduction, joint_zero, actuator_zero, joint_min, joint_max, actuator_min, actuator_max, actuator_unit, wrap"
         )
         for entry in session.transmission:
             add(
@@ -1986,7 +2338,8 @@ def build_report(session: Session) -> str:
                 f"{format_float(entry.direction)}, {format_float(entry.reduction)}, "
                 f"{format_float(entry.joint_zero)}, {format_float(entry.actuator_zero)}, "
                 f"{format_float(entry.joint_min)}, {format_float(entry.joint_max)}, "
-                f"{format_float(entry.actuator_min)}, {format_float(entry.actuator_max)}"
+                f"{format_float(entry.actuator_min)}, {format_float(entry.actuator_max)}, "
+                f"{entry.actuator_unit}, {entry.wrap or '不适用'}"
             )
     add("")
 
@@ -2004,19 +2357,29 @@ def build_report(session: Session) -> str:
     add("4. Transmission direction 和零位仍需真机低速标定")
     add("")
     add(REPORT_JSON_BEGIN)
-    add(json.dumps(session_to_payload(session), ensure_ascii=False, indent=2))
+    try:
+        add(json.dumps(session_to_payload(session), ensure_ascii=False, allow_nan=False, indent=2))
+    except (ValueError, TypeError) as exc:
+        raise ToolError(f"报告含无法编码的参数: {exc}") from exc
     add(REPORT_JSON_END)
     return "\n".join(lines) + "\n"
 
 
-def payload_to_session(payload: Dict[str, Any], report_path: Path) -> Session:
-    if int(payload.get("report_version", 0)) < 3:
-        raise ToolError("该 TXT 不是 v3 机读报告，无法可靠恢复自动 DH 模型")
-    source_path = Path(os.path.expanduser(str(payload.get("source_urdf", ""))))
-    if not source_path.is_file():
-        print(f"报告记录的 URDF 不存在: {source_path}")
-        source_path = Path(os.path.expanduser(prompt_text("请输入当前 URDF 路径")))
+def payload_to_session(
+    payload: Dict[str, Any], report_path: Path, *, source_path: Optional[Path] = None
+) -> Session:
+    if type(payload.get("report_version")) is not int or payload["report_version"] != 3:
+        raise ToolError("仅支持 v3 TXT 报告")
+    if source_path is None:
+        source_path = Path(str(payload.get("source_urdf", ""))).expanduser()
+        if not source_path.is_file():
+            if not sys.stdin.isatty():
+                raise ToolError("报告中的 URDF 不存在，请用 --urdf 指定原文件")
+            source_path = Path(prompt_text("请输入原 URDF 路径")).expanduser()
     model = parse_urdf(source_path)
+    expected_hash = payload.get("source_sha256")
+    if expected_hash and expected_hash != model.source_sha256:
+        raise ToolError("报告与所选 URDF 的 SHA-256 不一致，请提供匹配的原文件")
     base_link = str(payload.get("base_link", ""))
     tcp_link = str(payload.get("tcp_link", ""))
     chain = find_joint_chain(model, base_link, tcp_link)
@@ -2040,43 +2403,111 @@ def payload_to_session(payload: Dict[str, Any], report_path: Path) -> Session:
             generated_at=data.get("generated_at", ""),
             note=data.get("note", ""),
         )
-    session.transmission = [
-        TransmissionEntry(**entry) for entry in payload.get("transmission", [])
-    ]
-    expected_hash = payload.get("source_sha256")
-    actual_hash = sha256_file(model.path)
-    if expected_hash and expected_hash != actual_hash:
-        print(f"{WARNING_PREFIX} 当前 URDF SHA-256 与报告记录不一致")
-        print(f"  报告: {expected_hash}")
-        print(f"  当前: {actual_hash}")
+    mapping = payload.get("transmission", [])
+    if "transmission_extended" in payload:
+        if mapping:
+            raise ToolError("报告同时包含旧映射和扩展映射，无法确定使用哪一份")
+        mapping = payload["transmission_extended"]
+    session.transmission = [TransmissionEntry(**entry) for entry in mapping]
+    for row in session.transmission:
+        if (any(type(value) is not int for value in
+                (row.joint_index, row.actuator_id, row.actuator_slot))
+                or any(type(value) not in (int, float) for value in
+                       (row.direction, row.reduction, row.joint_zero, row.actuator_zero,
+                        row.actuator_min, row.actuator_max))):
+            raise ToolError("报告中的执行器参数类型不正确")
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    for convention, dh in session.dh_models.items():
+        if convention != dh.convention:
+            raise ToolError("报告内的模型约定不一致")
+        check_model_geometry(session, dh)
     return session
 
 
-def load_report(path: Path) -> Session:
-    if not path.is_file():
-        raise ToolError(f"TXT 报告不存在: {path}")
+def _strict_object(items: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ToolError(f"报告 JSON 字段重复: {key}")
+        result[key] = value
+    return result
+
+
+def _report_payload(path: Path) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8")
-    pattern = (
-        re.escape(REPORT_JSON_BEGIN) + r"\s*(\{.*?\})\s*" + re.escape(REPORT_JSON_END)
+    pattern = re.escape(REPORT_JSON_BEGIN) + r"\s*(\{.*?\})\s*" + re.escape(REPORT_JSON_END)
+    matches = re.findall(pattern, text, flags=re.DOTALL)
+    if len(matches) != 1:
+        raise ToolError("TXT 应包含唯一的 v3 机读 JSON")
+    data = json.loads(
+        matches[0], object_pairs_hook=_strict_object,
+        parse_constant=lambda value: parse_float(value, "JSON"),
+        parse_float=lambda value: parse_float(value, "JSON"),
     )
-    match = re.search(pattern, text, flags=re.DOTALL)
-    if match is None:
-        raise ToolError(
-            "该 TXT 没有 v3 机读 JSON。旧版报告如果 DH 为未配置状态无法比较；"
-            "请用新版脚本重新加载 URDF 并自动生成后导出"
-        )
+    if not isinstance(data, dict):
+        raise ToolError("报告 JSON 须为对象")
+    return data
+
+
+def load_report(path: Path, *, source_path: Optional[Path] = None) -> Session:
+    """旧报告只提供参数，验证结论由当前程序从原始 URDF 重算"""
     try:
-        payload = json.loads(match.group(1))
-    except json.JSONDecodeError as exc:
-        raise ToolError(f"报告中的机读 JSON 损坏: {exc}") from exc
-    return payload_to_session(payload, path.resolve())
+        session = payload_to_session(_report_payload(path), path.resolve(), source_path=source_path)
+        if not session.dh_models:
+            raise ToolError("报告中没有 DH/MDH 模型")
+        for model in session.dh_models.values():
+            validate_fk_model(session, model)
+        return session
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+        raise ToolError(f"无法读取 v3 报告: {exc}") from exc
+
+
+def write_report(session: Session, path: Path, *, overwrite: bool = False) -> Path:
+    """同目录暂存整份报告，复核来源、实际字节与回读 FK 后再发布"""
+    source = ensure_model(session)
+    ensure_source_unchanged(source)
+    revision = session.revision
+    if not session.dh_models:
+        raise ToolError("请先生成 DH/MDH 模型")
+    if path.resolve() == source.path:
+        raise ToolError("不能覆盖 URDF 源文件")
+    if path.exists() and not overwrite:
+        raise ToolError("目标文件已存在，请先确认覆盖")
+    for model in session.dh_models.values():
+        if not validate_fk_model(session, model).passed:
+            raise ToolError(f"{model.convention} 未通过 FK 验证，已取消导出")
+    contents = build_report(session).encode("utf-8")
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(contents)
+        replay = load_report(temporary, source_path=source.path)
+        if (temporary.read_bytes() != contents or not all(r.passed for r in replay.fk_results.values())
+                or set(replay.dh_models) != set(session.dh_models)):
+            raise ToolError("报告回读与当前模型不一致，已取消导出")
+        ensure_source_unchanged(source)
+        if revision != session.revision:
+            raise ToolError("会话已切换，请重新导出")
+        if overwrite:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+        return path
+    except OSError as exc:
+        raise ToolError(f"报告写入失败: {exc}") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def choose_txt_report() -> Path:
     found = discover_files(Path.cwd(), "*.txt")
     mode = prompt_choice(
         "TXT 选择方式",
-        [f"从当前目录发现的 TXT 中选择（{len(found)} 个）", "手动输入 TXT 路径"],
+        [f"从当前目录发现的 {len(found)} 个 TXT 中选择", "手动输入 TXT 路径"],
         0 if found else 1,
     )
     if mode == 0 and found:
@@ -2116,16 +2547,63 @@ def menu_export(session: Session, default_output: Optional[Path] = None) -> Path
     ).resolve()
     if output.suffix.lower() != ".txt":
         output = output.with_suffix(".txt")
-    if output.exists() and not prompt_yes_no(f"文件已存在，覆盖 {output}", False):
+    overwrite = output.exists()
+    if overwrite and not prompt_yes_no(f"文件已存在，覆盖 {output}", False):
         raise ToolError("已取消导出")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(build_report(session), encoding="utf-8")
-    print(f"已导出: {output}")
-    if prompt_yes_no("是否立即用 URDF 对该报告中的 DH/MDH 进行精度验证", True):
-        menu_validate_current(session)
-        output.write_text(build_report(session), encoding="utf-8")
-        print(f"验证结果已回写到: {output}")
+    write_report(session, output, overwrite=overwrite)
+    print(f"已导出并回读验证 TXT 报告: {output}")
     return output
+
+
+def export_mcu(
+    session: Session, convention: str, path: Path, *, confirmed: bool = False,
+    budget: Optional[Dict[str, float]] = None, overwrite: bool = False,
+) -> None:
+    path = path.expanduser()
+    if path.resolve() == ensure_model(session).path:
+        raise ToolError("不能覆盖 URDF 源文件")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = mcu_module().export_bundle(
+        session, convention, path, confirmed=confirmed, budget=budget, overwrite=overwrite
+    )
+    single = result["validation"]["float32"]
+    kind = "含标定映射" if confirmed else "仅含几何参数"
+    print(f"已导出并回读验证 {convention} 模型包，{kind}: {path}")
+    print(
+        f"单精度仿真 {single['sample_count']} 组，最大位置差 {single['max_position_error_m']:.6g} m，"
+        f"最大姿态差 {single['max_rotation_error_rad']:.6g} rad"
+    )
+    print("未在目标板上验证")
+
+
+def menu_export_mcu(session: Session) -> None:
+    ensure_chain(session)
+    choice = prompt_choice("导出约定", ["标准 DH", "Craig MDH", "原生轴链"], 0)
+    convention = mcu_module().CONVENTIONS[choice]
+    confirmed = False
+    if session.transmission:
+        errors = mcu_module().transmission_errors(session)
+        if errors:
+            print("映射尚未就绪，本次仅导出几何参数")
+            for error in errors:
+                print(f"  {error}")
+        else:
+            show_transmission(session)
+            confirmed = prompt_yes_no("已逐轴实测并核对全部映射，确认随包导出", False)
+    budget = None
+    if prompt_yes_no("设置单精度误差预算", False):
+        budget = {
+            "position_m": prompt_float("最大位置差，单位 m"),
+            "rotation_rad": prompt_float("最大姿态差，单位 rad"),
+        }
+    default = f"{ensure_model(session).path.stem}_{convention}.zip"
+    path = Path(prompt_text("输出模型包路径", default)).expanduser()
+    if path.suffix.lower() != ".zip":
+        path = path.with_suffix(".zip")
+    overwrite = path.exists()
+    if overwrite and not prompt_yes_no(f"文件已存在，覆盖 {path}", False):
+        raise ToolError("已取消导出")
+    export_mcu(session, convention, path, confirmed=confirmed, budget=budget, overwrite=overwrite)
 
 
 # ========================= 菜单与命令行 =========================
@@ -2176,6 +2654,7 @@ def main_menu(session: Session, default_output: Optional[Path] = None) -> int:
             "校验当前配置完整性",
             "导出 TXT 报告",
             "退出",
+            "导出 MCU 模型包与 C99 源码",
         ]
         choice = prompt_choice("主菜单", options)
         try:
@@ -2201,9 +2680,11 @@ def main_menu(session: Session, default_output: Optional[Path] = None) -> int:
                 show_validation(session)
             elif choice == 10:
                 menu_export(session, default_output)
+            elif choice == 12:
+                menu_export_mcu(session)
             else:
                 return 0
-        except ToolError as exc:
+        except (ToolError, OSError) as exc:
             print(f"\n{ERROR_PREFIX} {exc}")
         except KeyboardInterrupt:
             print("\n操作已取消")
@@ -2216,7 +2697,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--urdf", type=Path, help="启动时预加载 URDF")
     parser.add_argument("--output", type=Path, help="导出时建议的 TXT 路径")
     parser.add_argument("--report", type=Path, help="启动时加载 v3 TXT 报告")
-    return parser.parse_args(argv)
+    parser.add_argument("--base", help="选择基座 link")
+    parser.add_argument("--tip", help="选择工具中心点 link")
+    parser.add_argument("--convention", choices=("standard", "modified", "native"),
+                        help="MCU 导出约定，默认为 standard")
+    parser.add_argument("--export-mcu", type=Path, metavar="MODEL.zip",
+                        help="非交互导出几何模型包，执行器映射需在菜单中单独确认")
+    parser.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的 MCU 模型包")
+    args = parser.parse_args(argv)
+    if (args.base is None) != (args.tip is None):
+        parser.error("--base 和 --tip 必须同时提供")
+    if args.base is not None and (args.urdf is None or args.report is not None):
+        parser.error("请使用 --urdf 选链，--report 沿用报告中的链")
+    if args.export_mcu and args.output:
+        parser.error("--output 仅用于交互式 TXT 导出，请在 --export-mcu 后指定 ZIP 文件")
+    if args.export_mcu and not args.report and not (args.urdf and args.base and args.tip):
+        parser.error("--export-mcu 需要 --urdf --base --tip 或 --report")
+    if not args.export_mcu and (args.convention or args.overwrite):
+        parser.error("--convention 和 --overwrite 仅可用于 --export-mcu")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2224,13 +2723,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     session = Session()
     try:
         if args.report is not None:
-            session = load_report(args.report)
+            session = load_report(args.report, source_path=args.urdf)
             print(f"已加载 TXT 报告: {args.report.resolve()}")
         elif args.urdf is not None:
             session.model = parse_urdf(args.urdf)
             print(f"已预加载 URDF: {session.model.path}")
+            if args.base is not None:
+                select_chain(session, args.base, args.tip)
+        if args.export_mcu:
+            export_mcu(session, args.convention or "standard", args.export_mcu,
+                       overwrite=args.overwrite)
+            return 0
         return main_menu(session, args.output)
-    except ToolError as exc:
+    except (ToolError, OSError) as exc:
         print(f"{ERROR_PREFIX} {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -2239,4 +2744,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # 避免 MCU 导出模块再次加载当前文件，导致 ToolError 和数据类标识不同
+    sys.modules[__spec__.name if __spec__ else "urdf_model_tool"] = sys.modules[__name__]
     raise SystemExit(main())

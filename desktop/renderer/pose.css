@@ -1,0 +1,223 @@
+#posePanel {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 16px 15px;
+  overflow: auto;
+  scrollbar-width: thin;
+  container-type: inline-size;
+}
+
+.pose-meta, .pose-tcp, .pose-editor > div, .pose-value, .pose-actions,
+.pose-library header, .pose-list > div, .pose-library form {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pose-meta { margin-bottom: 7px }
+#poseState, .pose-editor label {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#posePin, #poseDelta {
+  flex: none;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--second);
+}
+
+#posePin[aria-pressed=true], #posePanel .pose-axes button[aria-pressed=true],
+.pose-list button[aria-pressed=true] {
+  color: var(--brand-foreground);
+  background: var(--brand-surface);
+}
+
+.pose-axes {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(max-content, max(49px, calc((100% + 1px) / var(--axes) - 1px)));
+  gap: 1px;
+  margin-inline: -4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+#posePanel .pose-axes button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: auto;
+  padding: 6px 3px 5px;
+  border: none;
+  border-radius: 6px;
+  gap: 3px;
+  font: 500 12px/1.4 var(--mono);
+  color: var(--ink);
+  outline-offset: -2px;
+}
+
+#posePanel .pose-axes b {
+  color: var(--muted);
+  font-weight: 520;
+}
+
+#posePanel .pose-axes button[aria-pressed=true], .pose-axes .spring-marker {
+  background: var(--brand-surface);
+  box-shadow: inset 0 0 0 1px var(--brand-border);
+}
+#posePanel .pose-axes:has(.spring-marker) button[aria-pressed=true] {
+  background: transparent;
+  box-shadow: none;
+}
+#posePanel .pose-axes button[aria-pressed=true] b { color: inherit }
+
+.pose-tcp {
+  font: 500 12px/1.45 var(--mono);
+  margin: 11px 1px 12px;
+  white-space: nowrap;
+  flex-wrap: wrap;
+}
+.pose-tcp b { color: var(--muted); margin-right: 5px }
+.pose-editor { padding: 12px 0 8px; border-top: 1px solid var(--divide) }
+
+.pose-value {
+  font: 500 13px var(--mono);
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 49%, transparent);
+  padding-inline: 8px;
+  height: 29px;
+}
+.pose-value:focus-within {
+  border-color: var(--brand-solid);
+  box-shadow: 0 0 0 2px var(--brand-surface);
+}
+#poseValue, #poseRange {
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+#poseValue {
+  font: inherit;
+  text-align: right;
+  min-height: 0;
+  min-width: 54px;
+  max-width: 118px;
+  field-sizing: content;
+  height: auto;
+  outline: none;
+  appearance: textfield;
+}
+#poseValue::-webkit-inner-spin-button { display: none }
+#poseRange {
+  display: block;
+  width: 100%;
+  appearance: none;
+  height: 24px;
+  margin: 3px 0 0;
+  cursor: pointer;
+}
+#poseRange::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 4px;
+  background:
+    linear-gradient(to right, transparent calc(var(--zero) - .5px), var(--muted) calc(var(--zero) - .5px) calc(var(--zero) + .5px), transparent calc(var(--zero) + .5px)),
+    linear-gradient(to right, var(--line) var(--start), var(--brand-solid) var(--start) var(--end), var(--line) var(--end));
+}
+#poseRange::-webkit-slider-thumb {
+  appearance: none;
+  cursor: grab;
+  margin-top: -5.5px;
+  width: 14px;
+  height: 14px;
+  background: var(--surface);
+  border: 1.5px solid var(--brand-solid);
+  box-shadow: 0 1px 2px var(--divide);
+  border-radius: 50%;
+  transition: background .15s, transform .24s var(--out), box-shadow .15s;
+}
+@media (hover: hover) and (pointer: fine) {
+  #poseRange:hover::-webkit-slider-thumb {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-solid) 12%, transparent);
+  }
+}
+#poseRange:active::-webkit-slider-thumb {
+  cursor: grabbing;
+  transform: scale(.96);
+  background: var(--brand-solid);
+}
+
+#poseDelta { height: 26px; margin: 0 0 8px -5px; color: var(--success) }
+.pose-actions { justify-content: flex-end; gap: 4px }
+#posePanel .pose-actions button { height: 34px; padding: 0 11px }
+#poseOpen { margin-right: auto }
+
+@container (max-width: 356px) {
+  #posePanel .pose-actions button { padding-inline: 7px; font-size: 12px; gap: 4px }
+  #posePanel .pose-axes button { font-size: 11px; padding-inline: 1px }
+  .pose-tcp { gap: 2px; font-size: 11px }
+}
+@container (max-width: 275px) {
+  .pose-actions { flex-wrap: wrap }
+  .pose-actions svg { display: none }
+}
+@media (max-width: 759px) {
+  #posePanel { padding-inline: 10px }
+}
+@media (max-height: 780px) {
+  #posePanel { padding-block: 6px 11px }
+  .pose-meta { margin-bottom: 4px }
+  .pose-editor { padding-top: 7px }
+  .pose-tcp { margin-block: 7px 10px }
+}
+
+dialog.pose-library {
+  width: min(460px, calc(100vw - 28px));
+  max-height: 82vh;
+  padding: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 15px 70px #100b222b;
+}
+.pose-library::backdrop { background: rgb(12 14 24 / 28%) }
+.pose-library header { font-size: 16px }
+.pose-library header button { padding: 6px }
+.pose-list {
+  margin-block: 12px;
+  padding-block: 6px;
+  border-block: 1px solid var(--divide);
+  max-height: 48vh;
+  overflow: auto;
+}
+.pose-list > div + div { margin-top: 4px }
+.pose-list button:first-child {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+  height: auto;
+  text-align: left;
+  justify-content: start;
+  gap: 3px;
+  padding: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pose-list small { font: 12px/1.5 var(--mono); white-space: pre-wrap; color: var(--second) }
+.pose-list button + button { color: var(--danger); padding: 7px }
+.pose-library form input { flex: 1; min-width: 0; height: 34px; padding-inline: 9px }
+.pose-library > small { display: block; margin-top: 9px; color: var(--muted) }

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-urdf-app'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'">
+<title>URDF to DH</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="viewport.css">
+<script type="importmap" nonce="urdf-app">{"imports":{"three":"../node_modules/three/build/three.module.js","three/addons/":"../node_modules/three/examples/jsm/"}}</script>
+<link rel="stylesheet" href="pose.css">
+<link rel="stylesheet" href="device.css">
+<script src="../node_modules/lucide/dist/umd/lucide.min.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="bar" class="row">
+  <div id="brand"><img src="icon.png" alt="">URDF to DH Studio</div>
+  <button id="railToggle" class="square ghost" title="切换导航栏" aria-label="切换导航栏"></button>
+  <span class="rule"></span>
+  <button id="open" class="ghost" title="模型文件 · Ctrl+O"><span id="robot">打开模型</span><i data-icon="chevrons-up-down"></i></button>
+  <div class="fill"></div>
+  <button id="search" class="ghost" aria-label="搜索功能"><i data-icon="search"></i><span>搜索功能</span><kbd>Ctrl K</kbd></button>
+  <span class="rule"></span>
+  <button id="status" class="ghost" aria-label="本地计算服务"><i></i><span>离线计算</span><i data-icon="chevron-down"></i></button>
+  <button id="theme" class="square ghost" title="切换明暗主题" aria-label="切换明暗主题"></button>
+  <button id="settings" class="square ghost" data-page="settings" title="应用设置" aria-label="应用设置"><i data-icon="settings-2"></i></button>
+</header>
+<div id="workspace">
+  <div id="shade" hidden></div>
+  <aside id="rail">
+    <nav id="navigation" aria-label="工作台导航"></nav>
+    <div id="railfoot"><button class="ghost" data-page="settings"><i data-icon="settings-2"></i>应用设置</button></div>
+    <div id="railGrip" class="grip" title="拖动调整导航栏，双击还原"></div>
+  </aside>
+  <div id="center">
+    <div id="tabs" class="row">
+      <button id="back" class="ghost square" title="后退 · Alt+←" aria-label="后退"><i data-icon="arrow-left"></i></button>
+      <button id="forward" class="ghost square" title="前进 · Alt+→" aria-label="前进"><i data-icon="arrow-right"></i></button>
+      <span class="rule"></span>
+      <nav id="crumbs" class="row" aria-label="页面路径"></nav>
+      <div class="fill"></div>
+      <button id="compare" aria-label="模型对照"><i data-icon="panel-right"></i><span>模型对照</span></button>
+    </div>
+    <div id="stage">
+      <main id="desk" tabindex="-1">
+        <div class="inner">
+          <div id="page"></div>
+          <div id="devicePage" hidden></div>
+        </div>
+      </main>
+      <aside id="refDock" aria-label="模型对照">
+        <div id="dockGrip" class="grip" title="拖动调整对照区，双击还原"></div>
+        <div id="dockHead" class="row">
+          <strong>模型对照</strong>
+          <div class="fill"></div>
+          <button id="dockSide" class="square ghost"></button>
+          <button id="expand" class="square ghost"></button>
+          <button id="hideDock" class="square ghost" aria-label="关闭对照" title="关闭对照"><i data-icon="x"></i></button>
+        </div>
+        <div id="dockBody">
+          <div id="viewport">
+            <div id="viewTools" class="row">
+              <button id="view"><i data-icon="box"></i><span>透视图</span><i data-icon="chevron-down"></i></button>
+              <button id="fit" class="square" title="复位视角" aria-label="复位视角"><i data-icon="scan"></i></button>
+              <button id="layers" class="square" title="显示图层" aria-label="显示图层"><i data-icon="layers"></i></button>
+            </div>
+          </div>
+          <div id="posePanel"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+<div id="menu" popover="auto"></div>
+<dialog id="panel" aria-labelledby="dialogTitle">
+  <div class="between"><h2 id="dialogTitle"></h2><button id="close" class="square ghost" aria-label="关闭"><i data-icon="x"></i></button></div>
+  <div id="content"></div>
+</dialog>
+<div id="toast" role="status" hidden><span></span><button class="square ghost" aria-label="关闭"><i data-icon="x"></i></button></div>
+</body>
+</html>

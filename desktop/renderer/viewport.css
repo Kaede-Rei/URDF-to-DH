@@ -1,0 +1,89 @@
+.uv-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  background: linear-gradient(var(--sky, #f8f9f9), var(--horizon, #e9eaea));
+  isolation: isolate;
+  cursor: grab;
+}
+[data-theme="dark"] .uv-stage {
+  background: linear-gradient(var(--sky, #2c3034), var(--horizon, #41464b));
+}
+.uv-stage:active { cursor: grabbing }
+.uv-stage.uv-hot, .uv-stage.uv-drag { cursor: move }
+.uv-stage canvas { position: absolute; inset: 0; width: 100%; height: 100% }
+.uv-stage canvas:last-of-type { pointer-events: none }
+.uv-stage .uv-model {
+  position: absolute;
+  bottom: 13px;
+  right: 13px;
+  max-width: 66%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted, #685e5b);
+  pointer-events: none;
+  font: italic 500 12px/1.25 var(--mono, monospace);
+}
+[data-theme="dark"] .uv-stage .uv-model { color: var(--muted, #c6bdb9) }
+.uv-stage .uv-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  padding: 0 7px;
+  min-width: 42px;
+  max-width: 146px;
+  height: 22px;
+  display: block;
+  border-radius: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 20px;
+  color: #743349;
+  background: #fff5f8;
+  border: 1px solid #965a7066;
+  pointer-events: none;
+  box-sizing: border-box;
+  text-align: center;
+}
+.uv-stage .uv-tag.uv-compare { color: #325465; background: #eff8fb; border-color: #426d7f66 }
+[data-theme="dark"] .uv-stage span.uv-tag { color: #ffc7d5; background: #402831; border-color: #f2bed266 }
+[data-theme="dark"] .uv-stage span.uv-compare { color: #a5cee0; background: #233842; border-color: #a5cee066 }
+.uv-stage button.uv-tag {
+  pointer-events: auto;
+  cursor: pointer;
+  color: #fff;
+  background: #1e293bcc;
+  border-color: #ffffffd0;
+  border-radius: 16px;
+  min-width: 27px;
+  height: 27px;
+  padding: 0 4px;
+  line-height: 25px;
+}
+.uv-stage button.uv-tag:hover,
+.uv-stage button.uv-tag:focus-visible { box-shadow: 0 0 0 3px var(--brand-solid, #965a70) }
+.uv-stage button.uv-tag[aria-pressed="true"] { background: #9a526b; z-index: 1 }
+.uv-stage .uv-tag[hidden] { display: none }
+.uv-stage .uv-alert {
+  position: absolute;
+  top: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 9px;
+  max-width: 95%;
+  background: var(--surface, #fff8e8);
+  color: var(--ink, #87531b);
+  font-size: 12px;
+  border-radius: 5px;
+  pointer-events: none;
+}
+.uv-stage .uv-alert:empty { display: none }

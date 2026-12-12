@@ -1,0 +1,48 @@
+typedef struct {
+    size_t slot;
+    float ratio, q0, a0;
+    float qmin, qmax, amin, amax;
+    float at_qmin, at_qmax;
+} calibration;
+
+const uint32_t arm_actuator_ids[ARM_DOF] = {@IDS@};
+static const calibration mapping[ARM_DOF] = {
+@ROWS@
+};
+
+/* Resolve endpoints explicitly to avoid one-ULP overshoot after inversion */
+static int convert(const float *src, size_t count, float *dst, int inverse)
+{
+    if (!src || !dst || count != ARM_DOF) return ARM_INVALID_ARGUMENT;
+    float result[ARM_DOF];
+    for (size_t i = 0; i < count; ++i) {
+        const calibration *p = &mapping[i];
+        float x = src[inverse ? p->slot : i], q, a;
+        if (!isfinite(x)) return ARM_NONFINITE;
+        if (inverse) {
+            a = x;
+            q = a == p->at_qmin ? p->qmin : a == p->at_qmax ? p->qmax
+              : p->q0 + (a - p->a0) / p->ratio;
+        } else {
+            q = x;
+            a = q == p->qmin ? p->at_qmin : q == p->qmax ? p->at_qmax
+              : p->a0 + p->ratio * (q - p->q0);
+        }
+        if (!isfinite(a) || !isfinite(q)) return ARM_NONFINITE;
+        if (q < p->qmin || q > p->qmax || a < p->amin || a > p->amax)
+            return ARM_OUT_OF_RANGE;
+        result[inverse ? i : p->slot] = inverse ? q : a;
+    }
+    memcpy(dst, result, sizeof result);
+    return ARM_OK;
+}
+
+int arm_joint_to_actuator(const float *q, size_t count, float *a)
+{
+    return convert(q, count, a, 0);
+}
+
+int arm_actuator_to_joint(const float *a, size_t count, float *q)
+{
+    return convert(a, count, q, 1);
+}
