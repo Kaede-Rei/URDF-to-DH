@@ -2,28 +2,28 @@
 """
 URDF 机械臂模型终端工具 v3
 
-核心能力：
+核心能力
 1. 选择并解析 URDF，选择 base_link 与 tcp_link
 2. 根据关节轴线几何关系自动生成传统 DH 参数
 3. 将传统 DH 自动等价转换为 Craig 改进 DH（MDH）
 4. 使用随机关节样本分别执行 URDF FK 与 DH/MDH FK，统计位置和姿态误差
 5. 可选使用数值 IK 对 URDF 与 DH/MDH 后端进行交叉验证
 6. 配置关节—执行器 Transmission 与外部 base/tool 附加变换
-7. 导出一个中文 TXT 报告；报告内包含机读 JSON，可重新加载并与 URDF 比较
+7. 导出一个中文 TXT 报告，报告内包含机读 JSON，可重新加载并与 URDF 比较
 
-依赖：
-- numpy：自动 DH 生成与 FK 验证必需
+依赖
+- numpy：模型解析、自动 DH 生成与 FK 验证必需
 - scipy：仅 IK 验证必需
 
-安装：
+安装
     python3 -m venv .venv --prompt urdf_to_dh
     python3 -m pip install numpy scipy
 
-说明：
+说明
 - 本工具不会修改原始 URDF
 - 本工具不会输出 .c/.h
-- DH 建系不唯一；脚本生成的是一组与所选 URDF 串联链运动学等价的参数
-- 自动生成后必须通过 FK 随机采样验证；真机执行器方向仍需低速单关节点动确认
+- DH 建系不唯一，脚本生成的是一组与所选 URDF 串联链运动学等价的参数
+- 自动生成后必须通过 FK 随机采样验证，真机执行器方向仍需低速单关节点动确认
 """
 
 from __future__ import annotations
@@ -96,6 +96,8 @@ class UrdfJoint:
     origin_rpy: Vec3 = (0.0, 0.0, 0.0)
     axis: Vec3 = (1.0, 0.0, 0.0)
     limit: JointLimit = field(default_factory=JointLimit)
+    mimic: Optional[Dict[str, Any]] = None
+    mimic_error: Optional[str] = None
 
 
 @dataclass
@@ -104,6 +106,8 @@ class UrdfModel:
     robot_name: str
     links: List[str]
     joints: List[UrdfJoint]
+    source_sha256: str = ""
+    geometry: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -200,12 +204,17 @@ class Session:
     fk_results: Dict[str, FkValidationResult] = field(default_factory=dict)
     ik_result: Optional[IkValidationResult] = None
     loaded_report_path: Optional[Path] = None
+    revision: int = 0
 
     @property
     def active_joints(self) -> List[UrdfJoint]:
         return [j for j in self.chain if j.joint_type in SUPPORTED_ACTIVE_JOINT_TYPES]
 
     def clear_chain_dependent_config(self) -> None:
+        self.revision += 1
+        self.base_link = self.tcp_link = None
+        self.external_base_transform = identity4()
+        self.external_tool_transform = identity4()
         self.chain.clear()
         self.dh_models.clear()
         self.transmission.clear()
@@ -458,97 +467,218 @@ def parse_vector(text: Optional[str], default: Vec3, field_name: str) -> Vec3:
     return float(values[0]), float(values[1]), float(values[2])  # type: ignore[arg-type]
 
 
-def parse_urdf(path: Path) -> UrdfModel:
-    if not path.is_file():
-        raise ToolError(f"URDF 文件不存在: {path}")
+def parse_origin(element: ET.Element, name: str) -> Tuple[Vec3, Vec3]:
+    origin = child_by_tag(element, "origin")
+    attr = origin.attrib if origin is not None else {}
+    return (
+        parse_vector(attr.get("xyz"), (0.0, 0.0, 0.0), f"{name}.origin.xyz"),
+        parse_vector(attr.get("rpy"), (0.0, 0.0, 0.0), f"{name}.origin.rpy"),
+    )
+
+
+def parse_material(element: ET.Element) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"material": element.get("name", "")}
+    color = child_by_tag(element, "color")
+    if color is not None:
+        parts = color.get("rgba", "").split()
+        rgba = [parse_float(part, "material.rgba") for part in parts]
+        if len(rgba) != 4 or any(x is None or x < 0 or x > 1 for x in rgba):
+            raise ToolError(f"材质 {result['material']} 的 rgba 应为 4 个 0 至 1 之间的数")
+        result["rgba"] = rgba
+    texture = child_by_tag(element, "texture")
+    if texture is not None:
+        result["texture"] = texture.get("filename", "")
+    return result
+
+
+def parse_geometry(
+    link: ET.Element, materials: Dict[str, Dict[str, Any]]
+) -> Iterable[Dict[str, Any]]:
+    name = link.attrib["name"]
+    for item in link:
+        layer = strip_namespace(item.tag)
+        if layer not in {"visual", "collision"}:
+            continue
+        group = child_by_tag(item, "geometry")
+        if group is None or len(group) != 1:
+            raise ToolError(f"{name}.{layer} 应包含一个 geometry 形状")
+        shape = group[0]
+        kind = strip_namespace(shape.tag)
+        prefix = f"{name}.{layer}.{kind}"
+        record: Dict[str, Any] = {
+            "link": name, "layer": layer, "type": kind, "name": item.get("name", ""),
+            "origin": as_matrix4(rpy_xyz_transform(*parse_origin(item, prefix))),
+            "rgba": None,
+        }
+        material = child_by_tag(item, "material")
+        if material is not None:
+            record.update(materials.get(material.get("name", ""), {}))
+            record.update(parse_material(material))
+        if kind == "mesh":
+            record["filename"] = shape.get("filename", "")
+            record["scale"] = parse_vector(shape.get("scale"), (1.0, 1.0, 1.0), prefix)
+        elif kind == "box":
+            size = parse_vector(shape.get("size"), (0.0, 0.0, 0.0), prefix)
+            if min(size) <= 0:
+                raise ToolError(f"{prefix}.size 应为正数")
+            record["size"] = size
+        elif kind in {"sphere", "cylinder"}:
+            for attr in (["radius"] if kind == "sphere" else ["radius", "length"]):
+                value = parse_float(shape.get(attr), f"{prefix}.{attr}")
+                if value is None or value <= 0:
+                    raise ToolError(f"{prefix}.{attr} 应为正数")
+                record[attr] = value
+        yield record
+
+
+def parse_joint(element: ET.Element) -> UrdfJoint:
+    name = element.get("name", "")
+    kind = element.get("type", "")
+    if not name.strip():
+        raise ToolError("发现缺少 name 的 joint")
+    if kind not in JOINT_TYPE_ZH:
+        raise ToolError(f"关节 {name} 的类型无效: {kind}")
+    parent = child_by_tag(element, "parent")
+    child = child_by_tag(element, "child")
+    if parent is None or child is None or not parent.get("link") or not child.get("link"):
+        raise ToolError(f"关节 {name} 缺少 parent 或 child 的 link")
+    xyz, rpy = parse_origin(element, name)
+    axis_element = child_by_tag(element, "axis")
+    axis = parse_vector(
+        axis_element.get("xyz") if axis_element is not None else None,
+        (1.0, 0.0, 0.0), f"{name}.axis",
+    )
+    if kind in SUPPORTED_ACTIVE_JOINT_TYPES:
+        norm = math.hypot(*axis)
+        if not math.isfinite(norm) or norm <= EPS or norm > math.sqrt(sys.float_info.max):
+            raise ToolError(f"关节 {name} 的 axis 为零或超出数值范围")
+    bound = child_by_tag(element, "limit")
+    limit = JointLimit()
+    if bound is not None:
+        limit = JointLimit(**{
+            key: parse_float(bound.get(key), f"{name}.limit.{key}")
+            for key in ("lower", "upper", "effort", "velocity")
+        })
+        if limit.lower is not None and limit.upper is not None and limit.lower > limit.upper:
+            raise ToolError(f"关节 {name} 的 limit.lower 大于 upper")
+        if any(x is not None and x < 0 for x in (limit.effort, limit.velocity)):
+            raise ToolError(f"关节 {name} 的 effort 和 velocity 不能为负数")
+    result = UrdfJoint(name, kind, parent.attrib["link"], child.attrib["link"],
+                       xyz, rpy, axis, limit)
+    mimic = child_by_tag(element, "mimic")
+    if mimic is not None:
+        result.mimic = {"joint": mimic.get("joint", "")}
+        for key, default in (("multiplier", "1"), ("offset", "0")):
+            value = parse_float(mimic.get(key, default), f"{name}.mimic.{key}")
+            if value is None:
+                raise ToolError(f"关节 {name} 的 mimic.{key} 为空")
+            result.mimic[key] = value
+    return result
+
+
+def validate_tree(model: UrdfModel) -> None:
+    links = set(model.links)
+    parents: Dict[str, UrdfJoint] = {}
+    by_name: Dict[str, UrdfJoint] = {}
+    for joint in model.joints:
+        if joint.name in by_name:
+            raise ToolError(f"URDF 中存在重复关节 {joint.name}")
+        by_name[joint.name] = joint
+        for link in (joint.parent, joint.child):
+            if link not in links:
+                raise ToolError(f"关节 {joint.name} 引用不存在的 link {link}")
+        if joint.child in parents:
+            raise ToolError(f"link {joint.child} 同时由 {parents[joint.child].name} 和 {joint.name} 连接")
+        parents[joint.child] = joint
+
+    visited = set()
+    for link in model.links:
+        path = set()
+        while link in parents and link not in visited:
+            if link in path:
+                raise ToolError(f"关节 {parents[link].name} 连接的 link {link} 存在环")
+            path.add(link)
+            link = parents[link].parent
+        visited.update(path)
+    roots = root_links(model)
+    if len(roots) != 1:
+        raise ToolError(f"URDF 应只有一个根节点，当前为 {', '.join(roots)}")
+
+    # 从动关系独立于关节树，只隔离受影响的分支
+    checked = set()
+    for joint in model.joints:
+        dependencies: Dict[str, UrdfJoint] = {}
+        current = joint
+        error = None
+        while current.mimic is not None:
+            if current.name in checked:
+                error = current.mimic_error
+                break
+            if current.name in dependencies:
+                error = f"关节 {current.name} 的 mimic 依赖成环"
+                break
+            dependencies[current.name] = current
+            source = current.mimic["joint"]
+            if source not in by_name:
+                error = f"关节 {current.name} 的 mimic 依赖不存在: {source}"
+                break
+            if (current.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES
+                    or by_name[source].joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES):
+                error = f"关节 {current.name} 与 {source} 的 mimic 需要单轴关节"
+                break
+            current = by_name[source]
+        for dependent in dependencies.values():
+            dependent.mimic_error = error
+        checked.update(dependencies)
+
+
+def parse_urdf_bytes(path: Path, data: bytes) -> UrdfModel:
     try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError as exc:
+        root = ET.fromstring(data)
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise ToolError(f"URDF XML 解析失败: {exc}") from exc
     if strip_namespace(root.tag) != "robot":
         raise ToolError("URDF 根节点不是 <robot>")
-
-    links: List[str] = []
-    joints: List[UrdfJoint] = []
+    materials = {
+        item.attrib["name"]: parse_material(item)
+        for item in root if strip_namespace(item.tag) == "material" and item.get("name")
+    }
+    model = UrdfModel(path.resolve(), root.get("name", path.stem), [], [],
+                      hashlib.sha256(data).hexdigest())
+    seen = set()
     for element in root:
         tag = strip_namespace(element.tag)
         if tag == "link":
-            name = element.attrib.get("name")
-            if name:
-                links.append(name)
-            continue
-        if tag != "joint":
-            continue
+            name = element.get("name", "")
+            if not name.strip():
+                raise ToolError("发现缺少 name 的 link")
+            if name in seen:
+                raise ToolError(f"URDF 中存在重复 link {name}")
+            seen.add(name)
+            model.links.append(name)
+            model.geometry.extend(parse_geometry(element, materials))
+        elif tag == "joint":
+            model.joints.append(parse_joint(element))
+    if not model.links or not model.joints:
+        raise ToolError("URDF 至少需要一个 link 和一个 joint")
+    validate_tree(model)
+    return model
 
-        name = element.attrib.get("name")
-        joint_type = element.attrib.get("type", "unknown")
-        if not name:
-            raise ToolError("发现缺少 name 的 joint")
-        parent_element = child_by_tag(element, "parent")
-        child_element = child_by_tag(element, "child")
-        if parent_element is None or child_element is None:
-            raise ToolError(f"关节 {name} 缺少 parent 或 child")
-        parent = parent_element.attrib.get("link", "")
-        child = child_element.attrib.get("link", "")
-        if not parent or not child:
-            raise ToolError(f"关节 {name} 的 parent/child 为空")
 
-        origin_element = child_by_tag(element, "origin")
-        origin_xyz = parse_vector(
-            origin_element.attrib.get("xyz") if origin_element is not None else None,
-            (0.0, 0.0, 0.0),
-            f"{name}.origin.xyz",
-        )
-        origin_rpy = parse_vector(
-            origin_element.attrib.get("rpy") if origin_element is not None else None,
-            (0.0, 0.0, 0.0),
-            f"{name}.origin.rpy",
-        )
-        axis_element = child_by_tag(element, "axis")
-        axis = parse_vector(
-            axis_element.attrib.get("xyz") if axis_element is not None else None,
-            (1.0, 0.0, 0.0),
-            f"{name}.axis",
-        )
-        limit_element = child_by_tag(element, "limit")
-        limit = JointLimit()
-        if limit_element is not None:
-            limit = JointLimit(
-                lower=parse_float(
-                    limit_element.attrib.get("lower"), f"{name}.limit.lower"
-                ),
-                upper=parse_float(
-                    limit_element.attrib.get("upper"), f"{name}.limit.upper"
-                ),
-                effort=parse_float(
-                    limit_element.attrib.get("effort"), f"{name}.limit.effort"
-                ),
-                velocity=parse_float(
-                    limit_element.attrib.get("velocity"), f"{name}.limit.velocity"
-                ),
-            )
-        joints.append(
-            UrdfJoint(
-                name=name,
-                joint_type=joint_type,
-                parent=parent,
-                child=child,
-                origin_xyz=origin_xyz,
-                origin_rpy=origin_rpy,
-                axis=axis,
-                limit=limit,
-            )
-        )
+def parse_urdf(path: Path) -> UrdfModel:
+    try:
+        return parse_urdf_bytes(path, path.read_bytes())
+    except OSError as exc:
+        raise ToolError(f"无法读取 URDF 文件 {path}: {exc}") from exc
 
-    if not links:
-        raise ToolError("URDF 中没有 link")
-    if not joints:
-        raise ToolError("URDF 中没有 joint")
-    if len(links) != len(set(links)):
-        raise ToolError("URDF 中存在重复 link 名称")
-    if len(joints) != len({joint.name for joint in joints}):
-        raise ToolError("URDF 中存在重复 joint 名称")
-    return UrdfModel(path.resolve(), root.attrib.get("name", path.stem), links, joints)
+
+def ensure_source_unchanged(model: UrdfModel) -> None:
+    try:
+        current = sha256_file(model.path)
+    except OSError as exc:
+        raise ToolError(f"无法复核 URDF 源文件，请重新加载: {exc}") from exc
+    if model.source_sha256 != current:
+        raise ToolError("URDF 源文件已经变化，请重新加载并验证")
 
 
 def root_links(model: UrdfModel) -> List[str]:
@@ -571,30 +701,34 @@ def find_joint_chain(
     if base_link == tcp_link:
         raise ToolError("base_link 与 tcp_link 不能相同")
 
-    outgoing: Dict[str, List[UrdfJoint]] = {}
-    for joint in model.joints:
-        outgoing.setdefault(joint.parent, []).append(joint)
-    paths: List[List[UrdfJoint]] = []
+    incoming = {joint.child: joint for joint in model.joints}
+    chain = []
+    link = tcp_link
+    while link != base_link:
+        if len(chain) >= len(incoming) or link not in incoming:
+            raise ToolError(f"无法找到 {base_link} -> {tcp_link} 的关节链")
+        joint = incoming[link]
+        chain.append(joint)
+        link = joint.parent
+    chain.reverse()
+    for joint in chain:
+        if joint.mimic_error:
+            raise ToolError(joint.mimic_error)
+        if joint.mimic is not None:
+            raise ToolError(
+                f"关节 {joint.name} 通过 mimic 依赖 {joint.mimic['joint']}，不能作为独立轴导出"
+            )
+        if joint.joint_type != "fixed" and joint.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES:
+            raise ToolError(f"关节 {joint.name} 为 {joint.joint_type}，不能导出为单轴")
+    return chain
 
-    def dfs(link: str, path: List[UrdfJoint], visited: set[str]) -> None:
-        if link == tcp_link:
-            paths.append(list(path))
-            return
-        if link in visited:
-            return
-        visited.add(link)
-        for joint in outgoing.get(link, []):
-            path.append(joint)
-            dfs(joint.child, path, visited)
-            path.pop()
-        visited.remove(link)
 
-    dfs(base_link, [], set())
-    if not paths:
-        raise ToolError(f"无法找到 {base_link} -> {tcp_link} 的关节链")
-    if len(paths) > 1:
-        raise ToolError("找到多条路径；当前工具只接受唯一串联链")
-    return paths[0]
+def select_chain(session: Session, base_link: str, tcp_link: str) -> None:
+    chain = find_joint_chain(ensure_model(session), base_link, tcp_link)
+    session.clear_chain_dependent_config()
+    session.base_link = base_link
+    session.tcp_link = tcp_link
+    session.chain = chain
 
 
 def urdf_fk(chain: Sequence[UrdfJoint], q_values: Sequence[float]) -> Any:
@@ -780,7 +914,7 @@ def generate_standard_dh(session: Session) -> DhModel:
         source="AUTO_GEOMETRIC",
         generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         note=(
-            "由相邻 URDF 关节轴的公法线自动建立传统 DH frame；"
+            "由相邻 URDF 关节轴的公法线自动建立传统 DH frame，"
             "dh_sign=+1，因为各 DH 关节轴按 URDF axis 正方向建立"
         ),
     )
@@ -821,7 +955,7 @@ def convert_standard_to_modified(standard: DhModel) -> DhModel:
         source="AUTO_FROM_STANDARD_DH",
         generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         note=(
-            "采用 Craig MDH: A_i=Tx(a_{i-1})Rx(alpha_{i-1})Rz(theta_i)Tz(d_i)；"
+            "采用 Craig MDH: A_i=Tx(a_{i-1})Rx(alpha_{i-1})Rz(theta_i)Tz(d_i)，"
             "由已验证的传统 DH 表等价移项得到"
         ),
     )
@@ -1087,7 +1221,7 @@ def validate_ik_backends(
         rotation_tolerance_rad=rotation_tolerance_rad,
         backend_results=results,
         note=(
-            "IK 使用同一数值 least-squares 求解器和相近初值；比较的是各模型能否收敛到同一目标位姿。"
+            "IK 使用同一数值 least-squares 求解器和相近初值，比较的是各模型能否收敛到同一目标位姿，"
             "机械臂可能存在多解，因此不同后端求得的关节角不要求逐项完全相同"
         ),
         validated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1236,11 +1370,7 @@ def menu_select_urdf(session: Session) -> None:
         path = Path(os.path.expanduser(prompt_text("URDF 路径")))
     model = parse_urdf(path)
     session.model = model
-    session.base_link = None
-    session.tcp_link = None
     session.clear_chain_dependent_config()
-    session.external_base_transform = identity4()
-    session.external_tool_transform = identity4()
     print(f"已加载: {model.path}")
     print(f"机器人名称: {model.robot_name}")
     print(f"link 数量: {len(model.links)}，joint 数量: {len(model.joints)}")
@@ -1262,21 +1392,16 @@ def menu_configure_chain(session: Session) -> None:
         try:
             find_joint_chain(model, base_link, link)
             reachable.append(link)
-        except ToolError:
-            continue
+        except ToolError as exc:
+            if link in leaves:
+                print(f"{link} 不可用: {exc}")
     default_tip = session.tcp_link if session.tcp_link in reachable else None
     reachable_leaves = [link for link in leaves if link in reachable]
     if default_tip is None and len(reachable_leaves) == 1:
         default_tip = reachable_leaves[0]
     tcp_link = choose_name("选择 tcp_link", reachable, default_tip)
-    chain = find_joint_chain(model, base_link, tcp_link)
-    session.base_link = base_link
-    session.tcp_link = tcp_link
-    session.chain = chain
-    session.dh_models.clear()
-    session.transmission.clear()
-    session.fk_results.clear()
-    session.ik_result = None
+    select_chain(session, base_link, tcp_link)
+    chain = session.chain
     print(f"已选择链: {base_link} -> {tcp_link}")
     print(f"链中 joint 总数: {len(chain)}，主动自由度: {len(session.active_joints)}")
     for index, joint in enumerate(chain):
@@ -1410,7 +1535,7 @@ def menu_view_or_edit_dh(session: Session) -> None:
             break
         edit_dh_entry(model.entries[choice])
         model.source = "AUTO_THEN_MANUAL_EDIT"
-        model.note += "；参数已被人工修改"
+        model.note += "，参数已被人工修改"
         session.fk_results.pop(convention, None)
         session.ik_result = None
         print_dh_model(model)
@@ -1654,7 +1779,7 @@ def menu_transmission(session: Session) -> None:
         elif choice == 3:
             if prompt_yes_no("确认恢复默认映射", False):
                 session.transmission = default_transmission(active)
-                print("已恢复默认映射；direction 全部为 +1")
+                print("已恢复默认映射，direction 全部为 +1")
         else:
             break
 
@@ -1703,7 +1828,7 @@ def prompt_transform(name: str, current: Matrix4) -> Matrix4:
 def menu_external_transforms(session: Session) -> None:
     ensure_chain(session)
     print_header("配置链外附加 base/tool transform")
-    print("这些矩阵位于 URDF 选链之外；自动 DH 自己还会生成 model_base/model_tool")
+    print("这些矩阵位于 URDF 选链之外，自动 DH 自己还会生成 model_base/model_tool")
     session.external_base_transform = prompt_transform(
         "外部 base transform", session.external_base_transform
     )
@@ -1781,7 +1906,7 @@ def validate_session(session: Session) -> List[str]:
 
     if not session.transmission and active_names:
         warnings.append(
-            "尚未配置关节—执行器映射；该项不影响 DH 精度验证，但不能直接控制真机"
+            "尚未配置关节—执行器映射，该项不影响 DH 精度验证，但不能直接控制真机"
         )
     if session.transmission:
         ids = [entry.actuator_id for entry in session.transmission]
@@ -1829,10 +1954,11 @@ def sha256_file(path: Path) -> str:
 def session_to_payload(session: Session) -> Dict[str, Any]:
     model = ensure_model(session)
     ensure_chain(session)
+    ensure_source_unchanged(model)
     return {
         "report_version": 3,
         "source_urdf": str(model.path),
-        "source_sha256": sha256_file(model.path),
+        "source_sha256": model.source_sha256,
         "robot_name": model.robot_name,
         "base_link": session.base_link,
         "tcp_link": session.tcp_link,
@@ -1870,7 +1996,7 @@ def build_report(session: Session) -> str:
         f"生成时间(generated_at) = {datetime.now().astimezone().isoformat(timespec='seconds')}"
     )
     add(f"源 URDF 路径(source_urdf) = {model.path}")
-    add(f"源文件 SHA-256(source_sha256) = {sha256_file(model.path)}")
+    add(f"源文件 SHA-256(source_sha256) = {model.source_sha256}")
     add(f"机器人名称(robot_name) = {model.robot_name}")
     add(f"基座 link(base_link) = {session.base_link}")
     add(f"末端 link(tcp_link) = {session.tcp_link}")
@@ -2044,7 +2170,7 @@ def payload_to_session(payload: Dict[str, Any], report_path: Path) -> Session:
         TransmissionEntry(**entry) for entry in payload.get("transmission", [])
     ]
     expected_hash = payload.get("source_sha256")
-    actual_hash = sha256_file(model.path)
+    actual_hash = model.source_sha256
     if expected_hash and expected_hash != actual_hash:
         print(f"{WARNING_PREFIX} 当前 URDF SHA-256 与报告记录不一致")
         print(f"  报告: {expected_hash}")
@@ -2062,7 +2188,7 @@ def load_report(path: Path) -> Session:
     match = re.search(pattern, text, flags=re.DOTALL)
     if match is None:
         raise ToolError(
-            "该 TXT 没有 v3 机读 JSON。旧版报告如果 DH 为未配置状态无法比较；"
+            "该 TXT 没有 v3 机读 JSON，旧版报告如果 DH 为未配置状态无法比较，"
             "请用新版脚本重新加载 URDF 并自动生成后导出"
         )
     try:
