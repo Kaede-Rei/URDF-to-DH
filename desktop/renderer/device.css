@@ -1,0 +1,107 @@
+#devicePage {
+  container: device / inline-size;
+  --mc-paper: color-mix(in srgb, var(--surface) 50%, transparent);
+}
+#devicePage p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere }
+.mc-tools, .mc-search, .mc-head, .mc-mode, .mc-strip, .mc-confirm label, .mc-run, .mc-diff { display: flex; align-items: center; gap: 9px }
+.mc-tools { padding: 20px 0 13px; border-bottom: 1px solid var(--divide) }
+.mc-tools button, .mc-run button, [data-review=group] { min-height: 35px }
+.mc-search { flex: 0 1 265px; margin-right: auto; min-width: 95px; padding: 0 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--mc-paper); color: var(--muted) }
+.mc-search:focus-within { border-color: var(--brand-foreground); box-shadow: 0 0 0 3px var(--brand-surface) }
+#devicePage .mc-search input { flex: 1; min-width: 0; height: 35px; padding: 0; font-size: 14px; background: none; color: var(--ink); border: none; outline: none; box-shadow: none }
+.mc-search input::placeholder { color: var(--muted) }
+#devicePage [data-review=all] { min-width: 100px }
+.mc-layout { display: grid; grid-template-columns: 162px minmax(0,1fr); gap: clamp(22px,3.3cqw,43px); margin-top: 23px }
+.mc-layout nav { align-self: start; padding-right: 20px; border-right: 1px solid var(--divide) }
+#devicePage nav p { font-size: 12px; padding: 0 10px 6px }
+#devicePage nav p:not(:first-child) { margin-top: 18px }
+.mc-layout nav button { width: 100%; justify-content: space-between; height: 36px; padding-inline: 10px; margin-bottom: 2px; font-weight: 450 }
+.mc-layout nav span { font: 12px var(--mono); color: var(--brand-foreground) }
+#devicePage :is(nav,.mc-strip) [aria-pressed=true] { color: var(--brand-foreground); background: var(--brand-surface); font-weight: 600 }
+.mc-main { min-width: 0; container: device-main / inline-size }
+.mc-head { justify-content: space-between; flex-wrap: wrap; min-height: 34px; margin-bottom: 9px }
+.mc-head h2 { margin: 0; font-size: 16px }
+.mc-picker { display: none; height: 34px; padding: 0 9px; font-weight: 500 }
+.mc-mode { border-radius: 9px; padding: 3px; gap: 0; background: color-mix(in srgb, var(--ink) 5%, transparent) }
+#devicePage .mc-mode button { height: 28px; min-height: 28px; width: 52px; font-size: 13px; padding: 0; color: var(--muted); border-radius: 6px }
+#devicePage .mc-mode [aria-pressed=true] { background: var(--surface); color: var(--brand-foreground); box-shadow: 0 1px 3px #2b162011 }
+#mapping { margin-top: 23px }
+#mapping small { font: 12px var(--mono); color: var(--muted); margin-left: 8px }
+#mapping label { display: grid; gap: 8px; min-width: 0; font-size: 13px; color: var(--second) }
+#mapping label :is(input,select) { min-width: 0; width: 100%; color: var(--ink); font: 14px var(--mono); height: 34px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background-color: var(--mc-paper); transition: border-color .14s, box-shadow .18s, background-color .14s }
+#mapping input::-webkit-inner-spin-button { appearance: none }
+.mc-form { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 20px 26px; padding-bottom: 14px }
+.mc-form.budgets { grid-template-columns: repeat(2,minmax(0,1fr)) }
+.mc-strip { padding: 5px 0 11px; gap: 5px; flex-wrap: wrap; border-bottom: 1px solid var(--divide) }
+.mc-strip button { flex: 1 1 40px; position: relative; height: 35px; font: 13px var(--mono) }
+.mc-strip button.mc-edited::after { content: ''; position: absolute; right: 4px; top: 4px; width: 4px; height: 4px; border-radius: 50%; background: var(--brand-solid) }
+#mapping .mc-label { font: 550 13px var(--mono); justify-content: flex-start; padding: 0 3px; gap: 0 }
+#mapping .mc-label small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.mc-strip + .mc-label { margin: 26px 0 31px; overflow-wrap: anywhere; color: var(--brand-foreground) }
+#mapping .mc-strip + .mc-label small { white-space: normal }
+.mc-sheet.cols-3 { --mc-cols: 3 }
+.mc-sheet.cols-4 { --mc-cols: 4 }
+.mc-sheet.cols-5 { --mc-cols: 5 }
+.mc-legend, .mc-axis { display: grid; grid-template-columns: minmax(90px,1fr) repeat(var(--mc-cols),minmax(0,1fr)); align-items: center; gap: 12px; padding: 10px 9px; border-bottom: 1px solid var(--divide) }
+.mc-legend { align-items: start; padding-block: 3px 12px; border-color: var(--line); font-size: 12px; color: var(--muted) }
+.mc-legend span { padding-left: 7px }
+.mc-legend span:first-child { padding-left: 3px }
+#mapping .mc-legend small { display: block; margin: 3px 0 0 }
+.mc-axis { transition: background-color .2s, box-shadow .2s; scroll-margin: 22px }
+.mc-axis:hover { background: var(--mc-paper) }
+.mc-axis.mc-active { box-shadow: inset 2px 0 var(--brand-solid); background: color-mix(in srgb, var(--brand-surface) 60%, transparent) }
+.mc-axis.mc-active .mc-label { color: var(--brand-foreground) }
+.mc-axis label > span { display: none }
+#mapping .mc-sheet.mixed label > span { display: block; font-size: 0 }
+#mapping .mc-sheet.mixed label small:empty { display: none }
+#mapping .mc-axis:not(.mc-active) label :is(input,select):not(:hover,:focus,.mc-edited) { border-color: transparent; background-color: color-mix(in srgb, var(--surface) 26%, transparent) }
+[data-theme=dark] #mapping .mc-axis:not(.mc-active) label :is(input,select):not(:hover,:focus,.mc-edited) { background-color: transparent }
+#mapping label :is(input,select).mc-edited { color: var(--brand-foreground); border-color: var(--brand-border); background-color: var(--brand-surface) }
+#mapping label :is(input,select):focus { outline: 0; border-color: var(--brand-solid); box-shadow: 0 0 0 3px var(--brand-surface) }
+[data-review=group] { margin-top: 19px }
+#devicePage .mc-empty { padding-block: 26px; text-align: center }
+.mc-diff { gap: 14px; border-bottom: 1px solid var(--divide); padding: 6px 0 }
+#mapping .mc-diff [data-go] { flex: 1; display: grid; grid-template-columns: 1fr 1.4fr; gap: 16px; text-align: left; white-space: normal; overflow-wrap: anywhere; height: auto; padding: 9px }
+#mapping .mc-diff small { display: block; margin: 4px 0 0 }
+.mc-diff [data-go] span + span { display: flex; align-items: center; gap: 12px; color: var(--muted); font: 13px var(--mono); min-width: 0 }
+.mc-diff svg { flex: none }
+.mc-diff strong { color: var(--brand-foreground); font-weight: 500 }
+.mc-confirm { margin-top: 25px; border-top: 1px solid var(--divide); padding-top: 18px }
+#mapping:has(.mc-axis) + [hidden] + .mc-confirm { margin-top: 0; border: 0 }
+.mc-confirm label { cursor: pointer; font-size: 14px }
+.mc-confirm input { accent-color: var(--brand-solid); margin: 0; width: 16px; height: 16px; flex-shrink: 0 }
+#devicePage .mc-confirm p { margin: 6px 0 0 25px }
+.mc-run { margin-top: 18px; flex-wrap: wrap; font-size: 13px; gap: 14px }
+#devicePage .mc-error { color: var(--danger) }
+.mc-ok { color: var(--success) }
+#preview { scroll-margin-bottom: 24px }
+#preview h3, #preview p:not(:empty) { margin: 16px 0 10px }
+#preview table { width: 100%; border-collapse: collapse; text-align: left; font: 13px var(--mono) }
+#preview th, #preview td { text-align: left; padding: 11px 6px; border-bottom: 1px solid var(--divide) }
+#preview th { font-family: inherit; font-weight: 500; color: var(--second) }
+@container device (max-width: 850px) {
+  .mc-layout { display: block }
+  .mc-layout nav, .mc-picker:not([hidden]) + h2 { display: none }
+  .mc-picker { display: block; flex: 1 1 140px; max-width: 260px }
+}
+@container device (max-width: 570px) {
+  .mc-tools { flex-wrap: wrap; gap: 4px }
+  .mc-search { flex: 1 1 90px; padding-inline: 7px; gap: 4px }
+  #resetMapping { width: 31px; padding: 0 }
+  #resetMapping span { display: none }
+  #devicePage [data-review=all] { min-width: 82px; padding-inline: 10px; font-size: 13px }
+  .mc-layout { margin-top: 17px }
+  .mc-picker { max-width: none }
+}
+@container device-main (max-width: 590px) {
+  .mc-legend { display: none }
+  .mc-axis, .mc-form { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; padding-block: 16px }
+  .mc-axis .mc-label { grid-column: 1 / -1 }
+  #mapping .mc-axis label > span, #mapping .mc-sheet.mixed label > span { display: block; font-size: 13px }
+  #mapping .mc-diff [data-go] { grid-template-columns: minmax(0,1fr); gap: 9px }
+  #preview table, #preview th { font-size: 12px }
+}
+@container device-main (max-width: 330px) {
+  .mc-form, .mc-form.budgets, .mc-axis { grid-template-columns: minmax(0,1fr) }
+  #preview td, #preview th { overflow-wrap: anywhere }
+}

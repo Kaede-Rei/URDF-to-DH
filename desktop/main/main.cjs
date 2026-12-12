@@ -95,8 +95,8 @@ app.whenReady().then(() => {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] },
     (_req, callback) => callback({ cancel: true }))
   window = new BrowserWindow({
-    width: 1500, height: 968, minWidth: 940, minHeight: 640, useContentSize: true,
-    show: false, backgroundColor: '#f4f7f8', title: 'URDF to DH',
+    width: 1480, height: 934, minWidth: 390, minHeight: 560, useContentSize: true,
+    show: false, backgroundColor: '#faf7f3', title: 'URDF to DH',
     icon: path.join(__dirname, '../renderer/icon.png'),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.cjs'),

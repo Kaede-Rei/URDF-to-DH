@@ -52,6 +52,7 @@ function assemble(work) {
     fs.accessSync(path.join(app, file), fs.constants.R_OK)
   }
   copy(modules, libraries, [
+    'lucide/LICENSE', 'lucide/dist/umd/lucide.min.js',
     'three/LICENSE', 'three/build/three.module.js', 'three/build/three.core.js',
     ...['controls/OrbitControls', 'loaders/GLTFLoader', 'loaders/STLLoader',
       'environments/RoomEnvironment', 'utils/BufferGeometryUtils', 'utils/SkeletonUtils']
@@ -60,7 +61,7 @@ function assemble(work) {
   const fonts = {
     '@fontsource-variable/inter': 'index.css',
     '@fontsource-variable/noto-sans-sc': 'index.css',
-    '@fontsource/ibm-plex-mono': 'latin-400.css'
+    '@fontsource/ibm-plex-mono': 'latin-500.css'
   }
   for (const [font, sheet] of Object.entries(fonts)) {
     const css = fs.readFileSync(fromPackage(font, sheet), 'utf8')
@@ -90,6 +91,7 @@ function assemble(work) {
     ...Object.entries(pkg.dependencies).map(([key, version]) =>
       key + ' ' + version + ' · resources/app/node_modules/' + key + '/LICENSE'),
     'Python、NumPy、SciPy、PyInstaller 与系统库 · resources/backend/_internal/licenses',
+    '工作台标志与字体 · resources/app/renderer/fonts/NOTICE.txt',
     'DM-Arm 实体与碰撞网格 · resources/urdf/meshes/SOURCE.md 与 COPYING'
   ]
   fs.writeFileSync(path.join(product, 'NOTICE.txt'), versions.join('\n') + '\n')

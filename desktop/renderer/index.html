@@ -8,98 +8,75 @@
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="viewport.css">
 <script type="importmap" nonce="urdf-app">{"imports":{"three":"../node_modules/three/build/three.module.js","three/addons/":"../node_modules/three/examples/jsm/"}}</script>
+<link rel="stylesheet" href="pose.css">
+<link rel="stylesheet" href="device.css">
+<script src="../node_modules/lucide/dist/umd/lucide.min.js"></script>
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<header>
-  <div class="row">
-    <strong class="brand"><img src="icon.svg" alt="">URDF to DH</strong>
-    <span class="divider"></span>
-    <button id="open" class="text" title="打开 URDF、XML 或导出的模型包 · Ctrl+O"><i data-icon="folder"></i><span id="filename">打开模型</span><i data-icon="down"></i></button>
-  </div>
-  <nav aria-label="工作区">
-    <button data-tab="model" class="active">模型转换</button><button data-tab="accuracy">精度验证</button><button data-tab="mcu">MCU 配置</button>
-  </nav>
-  <div class="row"><button id="settings" class="text" aria-label="工作台设置" title="工作台设置"><i data-icon="settings"></i></button><button id="export" class="primary" disabled><i data-icon="download"></i>导出模型</button></div>
+<header id="bar" class="row">
+  <div id="brand"><img src="icon.png" alt="">URDF to DH Studio</div>
+  <button id="railToggle" class="square ghost" title="切换导航栏" aria-label="切换导航栏"></button>
+  <span class="rule"></span>
+  <button id="open" class="ghost" title="模型文件 · Ctrl+O"><span id="robot">打开模型</span><i data-icon="chevrons-up-down"></i></button>
+  <div class="fill"></div>
+  <button id="search" class="ghost" aria-label="搜索功能"><i data-icon="search"></i><span>搜索功能</span><kbd>Ctrl K</kbd></button>
+  <span class="rule"></span>
+  <button id="status" class="ghost" aria-label="本地计算服务"><i></i><span>离线计算</span><i data-icon="chevron-down"></i></button>
+  <button id="theme" class="square ghost" title="切换明暗主题" aria-label="切换明暗主题"></button>
+  <button id="settings" class="square ghost" data-page="settings" title="应用设置" aria-label="应用设置"><i data-icon="settings-2"></i></button>
 </header>
-<main>
-  <aside id="left">
-    <section>
-      <div class="between"><h2>运动链</h2><span class="muted" id="dof"></span></div>
-      <label class="field">基座<select id="base"></select></label>
-      <label class="field">工具中心点<select id="tip"></select></label>
-      <div class="hint" id="delta"></div>
-    </section>
-    <div class="tree">
-      <div class="between"><h3>关节树</h3><button class="text" id="treeToggle" title="展开或收起其他分支" aria-label="切换分支"><i data-icon="filter"></i></button></div>
-      <div id="joints"></div><details id="others"><summary>其他末端</summary><div></div></details>
-    </div>
-    <button id="layers" class="text"><i data-icon="layers"></i>显示图层<span id="meshes" class="muted"></span><i data-icon="right"></i></button>
+<div id="workspace">
+  <div id="shade" hidden></div>
+  <aside id="rail">
+    <nav id="navigation" aria-label="工作台导航"></nav>
+    <div id="railfoot"><button class="ghost" data-page="settings"><i data-icon="settings-2"></i>应用设置</button></div>
+    <div id="railGrip" class="grip" title="拖动调整导航栏，双击还原"></div>
   </aside>
   <div id="center">
-    <div id="viewport">
-      <div class="vtools between">
-        <div class="bar"><button data-mode="solid" class="active"><i data-icon="cube"></i>实体</button><button data-mode="skeleton"><i data-icon="bones"></i>骨架</button><button data-mode="overlay"><i data-icon="layers"></i>叠加</button></div>
-        <div class="bar"><i data-icon="camera"></i><select id="view" aria-label="视角"><option value="home">自由视角</option><option value="front">正视图</option><option value="top">俯视图</option><option value="side">侧视图</option></select><span class="divider"></span><button id="fit" aria-label="复位视角" title="复位视角"><i data-icon="expand"></i></button></div>
-      </div>
-      <div id="tcp" class="row"></div>
+    <div id="tabs" class="row">
+      <button id="back" class="ghost square" title="后退 · Alt+←" aria-label="后退"><i data-icon="arrow-left"></i></button>
+      <button id="forward" class="ghost square" title="前进 · Alt+→" aria-label="前进"><i data-icon="arrow-right"></i></button>
+      <span class="rule"></span>
+      <nav id="crumbs" class="row" aria-label="页面路径"></nav>
+      <div class="fill"></div>
+      <button id="compare" aria-label="模型对照"><i data-icon="panel-right"></i><span>模型对照</span></button>
     </div>
-    <section class="poses">
-      <div class="between"><div class="row"><h2>关节姿态</h2><span class="pill">离线预览</span></div><button class="text" id="zero"><i data-icon="reset"></i>回到零位</button></div>
-      <div id="sliders"></div>
-    </section>
+    <div id="stage">
+      <main id="desk" tabindex="-1">
+        <div class="inner">
+          <div id="page"></div>
+          <div id="devicePage" hidden></div>
+        </div>
+      </main>
+      <aside id="refDock" aria-label="模型对照">
+        <div id="dockGrip" class="grip" title="拖动调整对照区，双击还原"></div>
+        <div id="dockHead" class="row">
+          <strong>模型对照</strong>
+          <div class="fill"></div>
+          <button id="dockSide" class="square ghost"></button>
+          <button id="expand" class="square ghost"></button>
+          <button id="hideDock" class="square ghost" aria-label="关闭对照" title="关闭对照"><i data-icon="x"></i></button>
+        </div>
+        <div id="dockBody">
+          <div id="viewport">
+            <div id="viewTools" class="row">
+              <button id="view"><i data-icon="box"></i><span>透视图</span><i data-icon="chevron-down"></i></button>
+              <button id="fit" class="square" title="复位视角" aria-label="复位视角"><i data-icon="scan"></i></button>
+              <button id="layers" class="square" title="显示图层" aria-label="显示图层"><i data-icon="layers"></i></button>
+            </div>
+          </div>
+          <div id="posePanel"></div>
+        </div>
+      </aside>
+    </div>
   </div>
-  <aside id="right">
-    <section class="params">
-      <div class="between"><h2>运动学参数</h2><select id="units" aria-label="显示单位"><option value="display">mm / °</option><option value="si">m / rad</option></select></div>
-      <div class="switch" id="convention"><button data-type="standard" class="active">标准 DH</button><button data-type="modified">改进 DH</button><button data-type="native">原生链</button></div>
-      <div id="parameters"></div><div id="transforms"></div>
-    </section>
-    <section class="validation">
-      <div class="between"><h2>正运动学验证</h2><span id="quality" class="badge">待验证</span></div>
-      <div id="stats"></div>
-      <button class="link" id="details">查看验证详情 <i data-icon="right"></i></button>
-    </section>
-    <section class="device">
-      <div class="between"><h2>MCU 导出</h2><span id="mapStatus" class="warn">待配置</span></div>
-      <p id="mapHint">执行器方向和零位未确认，可导出几何模型</p>
-      <button id="configure"><i data-icon="sliders"></i>配置执行器映射</button>
-    </section>
-  </aside>
-  <article id="accuracy" hidden>
-    <div class="between"><h1>精度验证</h1><div class="row"><button id="rerun">重新验证</button><button id="back">回到模型</button></div></div>
-    <p id="accuracyTitle"></p>
-    <div id="summary"></div>
-    <div id="matrices"></div>
-  </article>
-  <article id="mcu" hidden>
-    <div class="between"><h1>MCU 配置</h1><button id="checkMapping" class="primary">检查导出配置</button></div>
-    <p id="mcuTitle"></p>
-    <section>
-      <div class="between"><h2>执行器映射</h2><button id="resetMapping">恢复草稿</button></div>
-      <p>电机位置 = 电机零点 + 方向 × 比例 × (关节量 − 关节零点)，旋转量用 rad，移动量用 m</p>
-      <div id="mapping"></div>
-      <label class="confirm"><input id="confirmed" type="checkbox">我已按实物标定并核对全部映射，导出时包含双向换算</label>
-      <p class="note">未确认时只导出几何模型，映射草稿和默认值不会写入固件</p>
-    </section>
-    <section>
-      <h2>单精度误差预算</h2>
-      <div class="row budgets">
-        <label>最大位置差 · m<input id="posBudget" type="number" min="0" step="any" placeholder="留空仅测量"></label>
-        <label>最大姿态差 · rad<input id="rotBudget" type="number" min="0" step="any" placeholder="留空仅测量"></label>
-      </div>
-      <p>只比较主机 float32 仿真值，目标板的耗时和内存仍需实测</p>
-      <div id="preview"></div>
-    </section>
-  </article>
-</main>
-<footer class="between">
-  <div class="row"><i class="dot"></i><span id="status">本地模式</span><span class="divider"></span><span id="modelName"></span><span id="chain"></span></div>
-  <div class="row"><span id="unitStatus"></span><span class="divider"></span>导出单位 m / rad<span class="divider"></span><span id="hash"></span></div>
-</footer>
-<dialog id="panel">
-  <div class="between"><h2></h2><button class="text" id="close" aria-label="关闭"><i data-icon="close"></i></button></div>
+</div>
+<div id="menu" popover="auto"></div>
+<dialog id="panel" aria-labelledby="dialogTitle">
+  <div class="between"><h2 id="dialogTitle"></h2><button id="close" class="square ghost" aria-label="关闭"><i data-icon="x"></i></button></div>
   <div id="content"></div>
 </dialog>
-<div id="toast" hidden role="status"><span></span><button class="text" aria-label="关闭提示"><i data-icon="close"></i></button></div>
-</body></html>
+<div id="toast" role="status" hidden><span></span><button class="square ghost" aria-label="关闭"><i data-icon="x"></i></button></div>
+</body>
+</html>
