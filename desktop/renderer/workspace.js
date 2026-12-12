@@ -1,4 +1,5 @@
 import { $, all, html, icon, escape } from './icons.js'
+import { changeLayout, enterPage, fold, highlight } from './motion.js'
 
 const pages = {
   files: ['模型文件', 'boxes', '打开 URDF 或复验导出的 ZIP'],
@@ -86,10 +87,10 @@ export class Workspace {
     $('#railToggle').onclick = () => {
       if (this.narrow) this.drawer = !this.drawer
       else this.prefs.collapsed = !this.prefs.collapsed
-      this.layout()
+      this.layout(true)
       this.save()
     }
-    $('#shade').onclick = () => { this.drawer = false; this.layout() }
+    $('#shade').onclick = () => { this.drawer = false; this.layout(true) }
     $('#close').onclick = () => $('#panel').close()
     $('#panel').onclick = e => {
       if (e.target !== $('#panel')) return
@@ -119,10 +120,10 @@ export class Workspace {
     $('#dockSide').onclick = () => {
       this.prefs.side = this.bottom ? 'right' : 'bottom'
       this.full = false
-      this.layout()
+      this.layout(true)
       this.save()
     }
-    $('#expand').onclick = () => { this.full = !this.full; this.layout() }
+    $('#expand').onclick = () => { this.full = !this.full; this.layout(true) }
     document.addEventListener('click', e => {
       const button = e.target.closest('button')
       if (!button || button.disabled) return
@@ -155,7 +156,7 @@ export class Workspace {
   }
 
   grip(el, dimension) {
-    el.ondblclick = () => { delete this.prefs[dimension()]; this.layout(); this.save() }
+    el.ondblclick = () => { delete this.prefs[dimension()]; this.layout(true); this.save() }
     el.onpointerdown = e => {
       if (e.button !== 0 || !e.isPrimary) return
       const key = dimension()
@@ -177,19 +178,23 @@ export class Workspace {
     this.cameras.clear()
     this.viewport.setView('home')
     this.nav()
-    this.layout()
+    this.layout(true)
     this.save()
   }
 
   showDock(visible) {
     this.prefs.visible[this.current] = visible
     this.full = false
-    this.layout()
+    this.layout(true)
     this.save()
     if (visible && this.phone) $('#stage').scrollTop = 0
   }
 
-  layout() {
+  layout(animate = false) {
+    changeLayout(animate, () => this.updateLayout())
+  }
+
+  updateLayout() {
     const p = this.prefs
     this.narrow = innerWidth < 1100
     if (!this.narrow) this.drawer = false
@@ -226,23 +231,35 @@ export class Workspace {
     setButton('#expand', this.full ? '还原对照' : '放大对照', this.full ? 'minimize' : 'maximize')
   }
 
-  nav() {
-    const before = $('#rail .navrow.active')?.getBoundingClientRect()
+  buildNav() {
     const item = key => {
-      const active = key === this.current, expanded = this.prefs.expanded.includes(key)
       const kids = children(key)
-      const row = `<div class="navrow ${active ? 'active' : ''}">
-        <button class="ghost" data-page="${key}" ${active ? 'aria-current="page"' : ''}>${parent(key) ? '' : icon(pages[key][1],17)}${title(key)}</button>
-        ${kids.length ? `<button class="ghost square" data-fold="${key}" aria-expanded="${expanded}" aria-label="展开或收起${title(key)}">${icon(expanded ? 'chevron-down' : 'chevron-right',13)}</button>` : ''}</div>`
-      return row + (kids.length && expanded ? `<div class="sub">${kids.map(item).join('')}</div>` : '')
+      const row = `<div class="navrow">
+        <button class="ghost" data-page="${key}">${parent(key) ? '' : icon(pages[key][1],17)}${title(key)}</button>
+        ${kids.length ? `<button class="ghost square" data-fold="${key}" aria-label="展开或收起${title(key)}">${icon('chevron-right',13)}</button>` : ''}</div>`
+      return row + (kids.length ? `<div class="fold"><div class="sub">${kids.map(item).join('')}</div></div>` : '')
     }
     html('#navigation', `<div class="rail-label">模型</div>${['files','chain','layers'].map(item).join('')}
       <div class="rail-label">工作区</div>${item('convert')}${item('mcu')}`)
-    const active = $('#rail .navrow.active')
-    if (active && before?.height && !this.narrow) {
-      const delta = before.top - active.getBoundingClientRect().top
-      active.style.setProperty('--row-from', clamp(delta, -60, 60) + 'px')
+  }
+
+  nav() {
+    const group = $('#navigation')
+    const initial = !group.childElementCount
+    if (initial) this.buildNav()
+    const old = group.querySelector('.spring-marker') || group.querySelector('.active')
+    const before = old?.getBoundingClientRect()
+    for (const button of group.querySelectorAll('[data-fold]')) {
+      fold(button, this.prefs.expanded.includes(button.dataset.fold), initial)
     }
+    for (const button of group.querySelectorAll('[data-page]')) {
+      const active = button.dataset.page === this.current
+      button.parentElement.classList.toggle('active', active)
+      if (active) button.setAttribute('aria-current','page')
+      else button.removeAttribute('aria-current')
+    }
+    const active = group.querySelector('.active')
+    if (active !== old) highlight(group, active?.closest('[inert]') ? null : active, before)
     $('#railfoot button').classList.toggle('active', this.current === 'settings')
     $('#back').disabled = this.cursor <= 0
     $('#forward').disabled = this.cursor === this.history.length - 1
@@ -272,9 +289,10 @@ export class Workspace {
     const changed = this.current !== key
     this.current = key
     this.nav()
-    this.layout()
+    this.layout(true)
     if (changed && this.cameras.get(key)) this.viewport.setCameraState(this.cameras.get(key))
     this.render()
+    if (changed && document.body.classList.contains('loaded')) enterPage($('#desk .inner'))
     $('#desk').scrollTop = $('#stage').scrollTop = 0
   }
 

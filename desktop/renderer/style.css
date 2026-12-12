@@ -34,7 +34,6 @@
   --shadow: 0 1px 3px #432c3205;
   --pop-shadow: 0 2px 4px #4122210b, 0 13px 42px #21172024;
   --out: cubic-bezier(.23, 1, .32, 1);
-  --spring: linear(0,.34 9%,.8 18%,1.07 27%,1.13 36%,1.08 45%,1.018 57%,.986 70%,.995 85%,1);
   color-scheme: light;
 }
 :root[data-theme=dark] {
@@ -100,10 +99,8 @@ button,select,summary { cursor: pointer; user-select: none }
 button {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   padding: 0 12px; height: 35px; white-space: nowrap; font-weight: 500;
-  box-shadow: var(--shadow); transition: background .16s var(--out), color .16s var(--out), scale .16s var(--out);
+  box-shadow: var(--shadow); transition: background-color .12s var(--out), color .12s var(--out), box-shadow .18s var(--out), border-color .12s var(--out);
 }
-button:enabled:active { scale: .97 }
-.keyboard button:enabled:active,.reduced button:enabled:active { scale: 1 }
 button:disabled, input:disabled, select:disabled { cursor: default; opacity: .36 }
 button.ghost { background: transparent; box-shadow: none; border-color: transparent; padding: 0 8px }
 
@@ -151,7 +148,10 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
 }
 #rail .active button:first-child,#railfoot button.active { font-weight: 600 }
 .navrow .square { color: var(--muted) }
-.sub { margin: 6px 0 6px 18px; border-left: 1px solid var(--divide); padding-left: 7px }
+.fold { overflow: clip; margin-block: -3px }
+.fold .sub { position: relative; padding-block: 6px; padding-left: 8px; margin-left: 18px }
+.fold .sub::before { content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 1px; background: var(--divide) }
+.navrow button[aria-expanded=true] svg { rotate: 90deg }
 .sub .navrow { margin-bottom: 1px }
 #rail .sub button { height: 33px; font-size: 13px }
 #railfoot { margin-right: 7px; padding: 13px; border-top: 1px solid var(--edge); display: flex }
@@ -328,18 +328,26 @@ summary code { float: right; color: var(--muted); font-size: 12px }
 #results small { margin-left: auto; font-size: 12px; font-weight: 400 }
 #toast { display: flex; align-items: center; gap: 14px; position: fixed; z-index: 9; bottom: 25px; left: 50%; transform: translateX(-50%); padding: 6px 8px 6px 15px; width: max-content; max-width: min(560px,94vw); font-size: 13px }
 #toast span { max-height: 38vh; overflow-y: auto }
-/* 高频的键盘导航立即切换，鼠标打开浮层时从触发控件展开 */
-@keyframes currentPage { from { transform: translateY(var(--row-from, 0px)) } }
-:root #rail .navrow.active::before { animation: currentPage .19s var(--out) }
-@keyframes reveal { from { opacity: 0; transform: scale(.97) } }
-@keyframes dockIn { from { opacity: 0; transform: translateX(7px) } }
-@keyframes fadeIn { from { opacity: 0 } }
-:root :is(#menu:popover-open,#panel[open],.pose-library[open]) { animation: reveal .16s var(--out) }
-:root #stage:not(.bottom) #refDock:not([hidden]) { animation: dockIn .21s var(--out) }
-:root #stage.bottom #refDock:not([hidden]) { animation: fadeIn .16s var(--out) }
-body:not(.loaded) #page .heading { animation: fadeIn .16s var(--out) }
+/* Apply transient motion outside the Three.js drawing buffer */
 .keyboard :is(button,tr,.mc-axis) { transition: none }
-.keyboard :is(#menu,#panel,.pose-library,#refDock), .keyboard .navrow.active::before { animation-duration: 0s !important }
-@media (prefers-reduced-motion: reduce) {
-  button:enabled:active { scale: 1 }
+#rail[hidden][data-exiting], #refDock[hidden][data-exiting] {
+  position: fixed; display: flex !important; pointer-events: none; z-index: 7; margin: 0;
+}
+#navigation,.segment,.mc-mode { position: relative; isolation: isolate }
+.spring-marker {
+  position: absolute; left: 0; top: 0; z-index: -1; pointer-events: none;
+  border-radius: 6px; background: var(--surface); box-shadow: 0 1px 4px #2d1c230c;
+}
+#navigation .spring-marker {
+  border-radius: 8px; background: var(--active); box-shadow: inset 0 0 0 1px var(--edge), var(--shadow)
+}
+#navigation:has(.spring-marker) .navrow.active::before { display: none }
+#desk :is(.segment,.mc-mode):has(.spring-marker) button[aria-pressed=true] {
+  background: transparent; box-shadow: none;
+}
+#page details[data-folding] { overflow: clip }
+#page details[data-folding]::details-content { content-visibility: visible }
+.inner[style*="--enter"] :is(#page,#devicePage) > :not(.heading,h1) {
+  opacity: calc(.88 + .12 * var(--enter));
+  translate: 0 calc((1 - var(--enter)) * 6px);
 }

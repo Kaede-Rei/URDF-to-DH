@@ -41,6 +41,8 @@
 }
 
 .pose-axes {
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(max-content, max(49px, calc((100% + 1px) / var(--axes) - 1px)));
@@ -69,8 +71,13 @@
   font-weight: 520;
 }
 
-#posePanel .pose-axes button[aria-pressed=true] {
+#posePanel .pose-axes button[aria-pressed=true], .pose-axes .spring-marker {
+  background: var(--brand-surface);
   box-shadow: inset 0 0 0 1px var(--brand-border);
+}
+#posePanel .pose-axes:has(.spring-marker) button[aria-pressed=true] {
+  background: transparent;
+  box-shadow: none;
 }
 #posePanel .pose-axes button[aria-pressed=true] b { color: inherit }
 

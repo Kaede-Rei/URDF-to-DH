@@ -1,4 +1,5 @@
 import { icon } from './icons.js'
+import { highlight } from './motion.js'
 
 const demoHash = 'e79edf3d80b0f56ed56d70154edaea0436da0899e5ebf863c69763767beb5257'
 const demoNames = ['基座旋转', '肩部俯仰', '肘部俯仰', '腕部俯仰', '腕部偏转', '腕部旋转']
@@ -133,10 +134,7 @@ export class PosePanel {
       button.className = 'ghost'
       button.innerHTML = `<b>J${i + 1}</b><span></span>`
       button.title = axis.name
-      button.onclick = () => {
-        this.select(i)
-        this.onSelect(i)
-      }
+      button.onclick = () => this.onSelect(i)
       return button
     })
     this.axesBar.replaceChildren(...this.buttons)
@@ -149,11 +147,15 @@ export class PosePanel {
 
   select(index) {
     if (!this.axes.length) return
+    const old = this.axesBar.querySelector('.spring-marker') || this.axesBar.querySelector('[aria-pressed=true]')
+    const changed = this.selected !== index
+    const before = changed && old?.getBoundingClientRect()
     this.selected = this.axes[index] ? index : 0
     this.buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === this.selected)))
     const button = this.buttons[this.selected].getBoundingClientRect()
     const bar = this.axesBar.getBoundingClientRect()
     this.axesBar.scrollLeft += Math.min(0, button.left - bar.left) + Math.max(0, button.right - bar.right)
+    if (before) highlight(this.axesBar, this.buttons[this.selected], before)
     this.renderEditor()
   }
 
