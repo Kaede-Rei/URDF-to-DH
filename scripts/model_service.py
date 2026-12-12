@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
@@ -78,10 +79,23 @@ class ModelService:
 
     def select(self, base, tip):
         session = self.session
+        if not any(j.joint_type in u.SUPPORTED_ACTIVE_JOINT_TYPES
+                   for j in u.find_joint_chain(u.ensure_model(session), base, tip)):
+            raise u.ToolError("链中只有固定关节，请选取包含主动轴的末端")
         u.select_chain(session, base, tip)
-        self.models = {}
+        self.models = {"native": u.generate_native_model(session)}
+        diagnostic = ""
+        try:
+            standard = u.generate_standard_dh(session)
+            self.models["standard"] = standard
+            self.models["modified"] = u.convert_standard_to_modified(standard)
+        except (u.ToolError, np.linalg.LinAlgError, ArithmeticError, ValueError) as exc:
+            diagnostic = f"DH 建系失败，请检查相邻轴或改用原生链，{exc}"
+        session.dh_models = {k: v for k, v in self.models.items() if k != "native"}
         return {
             "revision": session.revision,
+            "models": {key: asdict(value) for key, value in self.models.items()},
+            "diagnostic": diagnostic,
             "base": session.base_link,
             "tip": session.tcp_link,
             "chain": [asdict(j) for j in session.chain],
@@ -89,7 +103,19 @@ class ModelService:
             "mapping": [asdict(t) for t in u.default_transmission(session.active_joints)],
         }
 
-    def pose(self, q):
+    def snapshot(self):
+        # 模型快照与交互会话隔离，避免后台验证改写新链
+        u.ensure_chain(self.session)
+        return deepcopy(self)
+
+    def validate(self, convention, cancelled=lambda: False):
+        model = self.models[convention]
+        u.ensure_source_unchanged(self.session.model)
+        result = u.validate_fk_model(self.session, model, cancelled=cancelled)
+        u.ensure_source_unchanged(self.session.model)
+        return asdict(result)
+
+    def pose(self, q, convention="standard"):
         session = self.session
         u.ensure_chain(session)
         active = session.active_joints
@@ -97,7 +123,21 @@ class ModelService:
             raise u.ToolError("请为每个主动轴提供一个有限关节量")
         values = dict(zip((j.name for j in active), q))
         frames = link_frames(session.model, values)
+        model = self.models[convention]
+        ref, actual = u.reference_fk(session, q), u.model_fk(session, model, q)
+        dh_frames = []
+        if convention != "native":
+            transform = frames[session.base_link] @ np.asarray(model.model_base_transform)
+            dh_frames.append(transform.tolist())
+            step = u.standard_dh_transform if convention == "standard" else u.modified_dh_transform
+            for entry, angle in zip(model.entries, q):
+                transform = transform @ step(entry, angle)
+                dh_frames.append(transform.tolist())
         return {
             "frames": {name: t.tolist() for name, t in frames.items()},
-            "tcp": u.reference_fk(session, q).tolist(),
+            "tcp": ref.tolist(),
+            "candidate": actual.tolist(),
+            "dhFrames": dh_frames,
+            "position": float(np.linalg.norm(ref[:3, 3] - actual[:3, 3])),
+            "rotation": u.rotation_error_rad(ref, actual),
         }

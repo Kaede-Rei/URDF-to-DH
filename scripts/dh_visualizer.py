@@ -2,24 +2,24 @@
 """
 DH / MDH 机械臂可视化工具
 
-特点：
+特点
 1. 直接读取 urdf_model_tool.py 导出的 TXT 报告中的机读 JSON
-2. 支持传统 DH 与 Craig 改进 DH（MDH）
+2. 支持传统 DH 与 Craig 改进 DH
 3. 支持终端手动输入 DH/MDH 参数
 4. 通过鼠标滑块或键盘实时修改 q_joint
 5. 显示 TCP 位置、RPY、OpenGL Renderer，以及当前关节值
 
-依赖：
+依赖
     python3 -m pip install numpy 'pyglet>=2,<3'
 
-运行：
+运行
     python3 dh_visualizer.py --report report.txt
     python3 dh_visualizer.py --report report.txt --model modified
     python3 dh_visualizer.py --manual
     python3 dh_visualizer.py --self-test
 
-操作：
-- 左侧拖动鼠标：旋转视角（向上拖动时视角向上抬）
+操作
+- 左侧拖动鼠标：旋转视角，向上拖动时视角向上抬
 - 左侧滚轮：缩放
 - 右侧拖动滑块：修改关节角或位移
 - 上/下：选择关节
@@ -135,7 +135,11 @@ def as_transform(value: Any, field_name: str) -> np.ndarray:
         raise VisualizerError(f"{field_name} 必须是 4x4 齐次变换矩阵")
     if not np.all(np.isfinite(array)):
         raise VisualizerError(f"{field_name} 存在非有限数")
-    if not np.allclose(array[3, :], [0.0, 0.0, 0.0, 1.0], atol=1e-8):
+    rotation = array[:3, :3]
+    if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-9, rtol=0)
+            or np.linalg.det(rotation) <= 0):
+        raise VisualizerError(f"{field_name} 的旋转部分必须为右手正交矩阵")
+    if not np.allclose(array[3, :], [0.0, 0.0, 0.0, 1.0], atol=1e-9, rtol=0):
         raise VisualizerError(f"{field_name} 最后一行应为 [0, 0, 0, 1]")
     return array
 
@@ -247,6 +251,12 @@ def forward_kinematics(
     return frames, tcp
 
 
+def frame_names(model: DhModel) -> List[str]:
+    """DH 表的行末帧不一定在同序号的物理关节轴上"""
+    prefix = "DH" if model.convention == "standard" else "MDH"
+    return [f"{prefix} {index}" for index in range(len(model.entries) + 1)]
+
+
 def matrix_to_rpy_zyx(rotation: np.ndarray) -> Tuple[float, float, float]:
     sy = math.hypot(float(rotation[0, 0]), float(rotation[1, 0]))
     singular = sy < 1e-9
@@ -300,7 +310,7 @@ def parse_report(path: Path) -> VisualizerConfig:
     end = text.find(REPORT_JSON_END)
     if begin < 0 or end < 0 or end <= begin:
         raise VisualizerError(
-            "该 TXT 不含机读配置 JSON；请使用新版 urdf_model_tool.py 重新导出"
+            "该 TXT 不含机读配置 JSON，请使用新版 urdf_model_tool.py 重新导出"
         )
     json_text = text[begin + len(REPORT_JSON_BEGIN) : end].strip()
     try:
@@ -429,7 +439,7 @@ def prompt_choice(
 ) -> int:
     print(title)
     for index, option in enumerate(options, start=1):
-        marker = "（默认）" if default_index == index - 1 else ""
+        marker = " · 默认" if default_index == index - 1 else ""
         print(f"  {index}. {option}{marker}")
     default = default_index + 1 if default_index is not None else None
     return prompt_int("请选择", default, 1, len(options)) - 1
@@ -465,7 +475,7 @@ def choose_report() -> Path:
     found = discover_reports(Path.cwd())
     mode = prompt_choice(
         "TXT 报告选择方式",
-        [f"从当前目录发现的 TXT 中选择（{len(found)} 个）", "手动输入路径"],
+        [f"从当前目录发现的 {len(found)} 个 TXT 中选择", "手动输入路径"],
         0 if found else 1,
     )
     if mode == 0 and found:
@@ -497,7 +507,7 @@ def manual_config() -> VisualizerConfig:
     robot_name = prompt_text("机器人名称", "Manual-Arm")
     convention_index = prompt_choice(
         "DH convention",
-        ["传统 DH（Standard DH）", "Craig 改进 DH（MDH）"],
+        ["标准 DH", "Craig 改进 DH"],
         0,
     )
     convention = "standard" if convention_index == 0 else "modified"
@@ -511,11 +521,11 @@ def manual_config() -> VisualizerConfig:
 
     entries: List[DhEntry] = []
     for index in range(dof):
-        print(f"\n--- 关节 {index + 1}/{dof} ---")
+        print(f"\n关节 {index + 1}/{dof}")
         joint_name = prompt_text("joint 名称", f"joint{index + 1}")
         joint_type_choice = prompt_choice(
             "joint 类型",
-            ["revolute（旋转）", "prismatic（移动）", "continuous（连续旋转）"],
+            ["revolute 旋转", "prismatic 移动", "continuous 连续旋转"],
             0,
         )
         joint_type = ["revolute", "prismatic", "continuous"][joint_type_choice]
@@ -580,14 +590,14 @@ def select_model(config: VisualizerConfig, requested: Optional[str]) -> DhModel:
     if requested is not None:
         if requested not in config.models:
             available = ", ".join(config.models)
-            raise VisualizerError(f"报告不含 {requested} 模型；可用模型: {available}")
+            raise VisualizerError(f"报告不含 {requested} 模型，可用模型: {available}")
         return config.models[requested]
 
     conventions = list(config.models)
     if len(conventions) == 1:
         return config.models[conventions[0]]
     names = [
-        "传统 DH（Standard DH）" if item == "standard" else "Craig 改进 DH（MDH）"
+        "标准 DH" if item == "standard" else "Craig 改进 DH"
         for item in conventions
     ]
     choice = prompt_choice(
@@ -613,11 +623,9 @@ def run_opengl_viewer(
             "缺少 pyglet，请执行: python3 -m pip install numpy 'pyglet>=2,<3'"
         ) from exc
 
-    # pyglet 2.x 的顶层 pyglet.gl 默认暴露现代 OpenGL Core API，
-    # glMatrixMode/glBegin 等固定管线函数位于 gl_compat 子模块。
-    # 本工具为了保持代码轻量，继续使用兼容管线，但必须显式导入 gl_compat。
+    # pyglet 2.x 的固定管线函数位于 gl_compat 子模块
     # 必须在导入 pyglet.gl / pyglet.window 之前关闭逐调用 glGetError 检查
-    # pyglet 的 debug_gl 默认开启；固定管线 glBegin/glEnd 区间内若包装器插入
+    # pyglet 的 debug_gl 默认开启，固定管线 glBegin/glEnd 区间内若包装器插入
     # glGetError，会污染 OpenGL 状态并在 glEnd 处表现为 GL_INVALID_OPERATION
     pyglet.options["shadow_window"] = False
     pyglet.options["debug_gl"] = False
@@ -628,7 +636,7 @@ def run_opengl_viewer(
         from pyglet.gl import gl_compat as gl
     except ImportError as exc:
         raise VisualizerError(
-            "当前 pyglet 未提供 gl_compat；请安装 pyglet 2.x："
+            "当前 pyglet 未提供 gl_compat，请安装 pyglet 2.x："
             "python3 -m pip install --upgrade 'pyglet>=2,<3'"
         ) from exc
     from pyglet.window import key, mouse
@@ -667,7 +675,7 @@ def run_opengl_viewer(
         )
     except Exception as exc:
         raise VisualizerError(
-            "无法创建 OpenGL 2.1 compatibility context；请检查 Mesa/显卡驱动或是否处于不支持 OpenGL 的远程桌面环境"
+            "无法创建 OpenGL 2.1 compatibility context，请检查 Mesa/显卡驱动或是否处于不支持 OpenGL 的远程桌面环境"
         ) from exc
 
     # 创建窗口后立即验证 legacy immediate mode 是否真的可用
@@ -684,7 +692,7 @@ def run_opengl_viewer(
         window.close()
         raise VisualizerError(
             "当前 OpenGL context 不允许 glBegin/glEnd 兼容管线，"
-            f"错误码=0x{int(legacy_test_error):04X}；请确认创建的是 Compatibility Profile"
+            f"错误码=0x{int(legacy_test_error):04X}，请确认创建的是 Compatibility Profile"
         )
 
     class Viewer:
@@ -703,7 +711,7 @@ def run_opengl_viewer(
             self.projection_matrix = np.eye(4, dtype=float)
             self.view_matrix = np.eye(4, dtype=float)
 
-            # 每个坐标系独立控制显示；world 表示固定世界原点坐标系
+            # 每个坐标系独立控制显示，world 表示固定世界原点坐标系
             self.frame_menu_open = False
             self.frame_visibility: Dict[str, bool] = {"world": True, "tcp": True}
             for frame_index in range(len(model.entries) + 1):
@@ -735,10 +743,8 @@ def run_opengl_viewer(
         def _frame_items(self) -> List[Tuple[str, str]]:
             """返回可独立开关的坐标系列表"""
             items: List[Tuple[str, str]] = [("world", "世界原点")]
-            items.append(("frame_0", "DH base"))
             items.extend(
-                (f"frame_{index}", entry.joint_name)
-                for index, entry in enumerate(model.entries, start=1)
+                (f"frame_{index}", name) for index, name in enumerate(frame_names(model))
             )
             items.append(("tcp", "TCP"))
             return items
@@ -812,8 +818,7 @@ def run_opengl_viewer(
             """
             用一组固定关节样本估计机械臂工作空间包围盒
 
-            场景中心、网格大小和滚轮缩放基准只在模型加载时确定一次，
-            避免拖动关节时网格线和相机观察中心跟着机械臂缩放或漂移
+            场景中心、网格大小和滚轮缩放基准只在加载时确定，拖动关节时保持不变
             """
             lower_upper = [joint_bounds(entry) for entry in model.entries]
             midpoint = [0.5 * (lower + upper) for lower, upper in lower_upper]
@@ -827,7 +832,7 @@ def run_opengl_viewer(
                 high_pose[index] = upper
                 samples.extend([low_pose, high_pose])
 
-            # 少量固定随机样本用于覆盖多关节组合伸展姿态；只在启动时计算一次
+            # 少量固定随机样本用于覆盖多关节组合伸展姿态，只在启动时计算一次
             rng = np.random.default_rng(20260727)
             for _ in range(48):
                 samples.append(
@@ -1124,7 +1129,7 @@ def run_opengl_viewer(
             legend_y = window.height - 22.0
             self._label(
                 "axis_legend_title",
-                "坐标轴：",
+                "坐标轴",
                 legend_x,
                 legend_y,
                 10,
@@ -1155,8 +1160,7 @@ def run_opengl_viewer(
                 current_x += 42.0
 
             frame_scale = max(self.model_span * 0.12, 0.025)
-            frame_names = ["DH base"] + [entry.joint_name for entry in model.entries]
-            for index, (frame, frame_name) in enumerate(zip(self.frames, frame_names)):
+            for index, (frame, frame_name) in enumerate(zip(self.frames, frame_names(model))):
                 if not self.frame_visibility.get(f"frame_{index}", False):
                     continue
                 projected = self._project_world_point(frame[:3, 3])
@@ -1316,7 +1320,7 @@ def run_opengl_viewer(
         def update_scroll_animation(self, dt: float) -> None:
             """将实际滚动位置平滑逼近目标位置
 
-            使用指数型插值，不引入 Qt 动画或额外线程；仅在仍有位移时请求重绘
+            使用指数型插值，不引入 Qt 动画或额外线程，仅在仍有位移时请求重绘
             """
             self._clamp_panel_scroll()
             difference = self.scroll_target - self.scroll_offset
@@ -1457,7 +1461,7 @@ def run_opengl_viewer(
 
             button_top = top - len(model.entries) * row_height - 8
 
-            # 可展开的坐标系选择菜单；每个坐标系都能独立开关
+            # 可展开的坐标系选择菜单，每个坐标系都能独立开关
             if self.frame_menu_open:
                 self._label(
                     "frame_menu_title",
@@ -1506,8 +1510,7 @@ def run_opengl_viewer(
                 button_top -= len(self._frame_items()) * item_height + 4.0
 
                 # “全部显示 / 全部隐藏”是坐标系菜单自身的操作行
-                # 这里必须为按钮本身和下方主操作区分别预留高度；旧版仅下移 39 px，
-                # 导致后绘制的“全部回零 / 限位中点”覆盖在这两个按钮上
+                # 菜单按钮和下方主操作区分别预留高度，避免按钮重叠
                 small_gap = 8.0
                 small_height = 27.0
                 menu_to_main_gap = 12.0
@@ -1815,7 +1818,7 @@ def self_test() -> None:
 
 
 def print_model_summary(config: VisualizerConfig, model: DhModel) -> None:
-    name = "传统 DH" if model.convention == "standard" else "Craig 改进 DH（MDH）"
+    name = "传统 DH" if model.convention == "standard" else "Craig 改进 DH"
     print("\n" + "=" * 72)
     print("即将可视化的模型")
     print("=" * 72)

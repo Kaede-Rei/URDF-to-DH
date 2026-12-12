@@ -5,7 +5,7 @@ URDF 机械臂模型终端工具 v3
 核心能力
 1. 选择并解析 URDF，选择 base_link 与 tcp_link
 2. 根据关节轴线几何关系自动生成传统 DH 参数
-3. 将传统 DH 自动等价转换为 Craig 改进 DH（MDH）
+3. 将传统 DH 自动等价转换为 Craig 改进 DH
 4. 使用随机关节样本分别执行 URDF FK 与 DH/MDH FK，统计位置和姿态误差
 5. 可选使用数值 IK 对 URDF 与 DH/MDH 后端进行交叉验证
 6. 配置关节—执行器 Transmission 与外部 base/tool 附加变换
@@ -40,7 +40,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
     import numpy as np
@@ -136,6 +136,24 @@ class DhModel:
 
 
 @dataclass
+class NativeEntry:
+    joint_name: str
+    joint_type: str
+    origin: Matrix4
+    axis: Vec3
+    q_min: Optional[float] = None
+    q_max: Optional[float] = None
+
+
+@dataclass
+class NativeModel:
+    entries: List[NativeEntry]
+    model_base_transform: Matrix4
+    model_tool_transform: Matrix4
+    convention: str = "native"
+
+
+@dataclass
 class TransmissionEntry:
     joint_name: str
     joint_index: int
@@ -166,6 +184,11 @@ class FkValidationResult:
     rotation_tolerance_rad: float
     passed: bool
     validated_at: str
+    max_position_q: List[float] = field(default_factory=list)
+    max_rotation_q: List[float] = field(default_factory=list)
+    boundary_count: int = 0
+    revision: int = 0
+    source_sha256: str = ""
 
 
 @dataclass
@@ -248,9 +271,25 @@ def identity4() -> Matrix4:
 
 def as_np_matrix(matrix: Matrix4) -> Any:
     npl = require_numpy()
-    array = npl.asarray(matrix, dtype=float)
-    if array.shape != (4, 4):
-        raise ToolError("齐次变换必须为 4x4 矩阵")
+    try:
+        array = npl.asarray(matrix, dtype=float)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ToolError("齐次变换矩阵应为数值矩阵") from exc
+    if array.shape != (4, 4) or not npl.isfinite(array).all():
+        raise ToolError("齐次变换必须为有限的 4x4 矩阵")
+    return array
+
+
+def as_rigid_transform(matrix: Matrix4) -> Any:
+    npl = require_numpy()
+    array = as_np_matrix(matrix)
+    rotation = array[:3, :3]
+    if not npl.allclose(array[3], [0, 0, 0, 1], atol=1e-9, rtol=0):
+        raise ToolError("齐次变换末行应为 0 0 0 1")
+    if not npl.allclose(rotation.T @ rotation, npl.eye(3), atol=1e-9, rtol=0):
+        raise ToolError("旋转矩阵不正交")
+    if npl.linalg.det(rotation) <= 0:
+        raise ToolError("旋转矩阵须为右手系，不能包含反射")
     return array
 
 
@@ -396,8 +435,6 @@ def rotation_error_rad(reference: Any, candidate: Any) -> float:
         ]
     )
     sine = 0.5 * float(np.linalg.norm(skew_vector))  # type: ignore[union-attr]
-    if sine < 1e-14 and cosine > 0.0:
-        return 0.0
     return math.atan2(sine, cosine)
 
 
@@ -559,6 +596,9 @@ def parse_joint(element: ET.Element) -> UrdfJoint:
             key: parse_float(bound.get(key), f"{name}.limit.{key}")
             for key in ("lower", "upper", "effort", "velocity")
         })
+        if kind == "continuous":
+            # 部分导出器写入上下限均为零的占位值，连续轴没有位置限位
+            limit.lower = limit.upper = None
         if limit.lower is not None and limit.upper is not None and limit.lower > limit.upper:
             raise ToolError(f"关节 {name} 的 limit.lower 大于 upper")
         if any(x is not None and x < 0 for x in (limit.effort, limit.velocity)):
@@ -789,6 +829,46 @@ def active_axis_records(
     return active, points, axes, zero_tcp
 
 
+def generate_native_model(session: Session) -> NativeModel:
+    """保持各轴在关节局部坐标系中的定义，按路径顺序折叠固定变换"""
+    npl = require_numpy()
+    pending = npl.eye(4)
+    entries: List[NativeEntry] = []
+    for joint in ensure_chain(session):
+        pending = pending @ rpy_xyz_transform(joint.origin_xyz, joint.origin_rpy)
+        if joint.joint_type == "fixed":
+            continue
+        if joint.mimic or joint.joint_type not in SUPPORTED_ACTIVE_JOINT_TYPES:
+            raise ToolError(f"关节 {joint.name} 不能作为独立单轴")
+        entries.append(NativeEntry(
+            joint_name=joint.name,
+            joint_type=joint.joint_type,
+            origin=as_matrix4(pending),
+            axis=tuple(normalize_vector(joint.axis).tolist()),
+            q_min=joint.limit.lower,
+            q_max=joint.limit.upper,
+        ))
+        pending = npl.eye(4)
+    if not entries:
+        raise ToolError("当前链没有主动关节")
+    return NativeModel(entries, identity4(), as_matrix4(pending))
+
+
+def native_fk(model: NativeModel, q_values: Sequence[float]) -> Any:
+    if len(q_values) != len(model.entries):
+        raise ToolError(f"原生 FK 输入维度应为 {len(model.entries)}，实际为 {len(q_values)}")
+    t = as_np_matrix(model.model_base_transform)
+    for entry, q in zip(model.entries, q_values):
+        if entry.joint_type == "prismatic":
+            motion = translation_axis_transform(entry.axis, float(q))
+        elif entry.joint_type in {"revolute", "continuous"}:
+            motion = rotation_axis_transform(entry.axis, float(q))
+        else:
+            raise ToolError(f"原生 FK 不支持关节类型 {entry.joint_type}")
+        t = t @ as_np_matrix(entry.origin) @ motion
+    return t @ as_np_matrix(model.model_tool_transform)
+
+
 # ========================= 自动 DH/MDH 生成 =========================
 
 
@@ -805,30 +885,37 @@ def common_normal_frame(
     v = normalize_vector(z_second)
     p = npl.asarray(p_first, dtype=float)
     q = npl.asarray(p_second, dtype=float)
-    dot_uv = float(u @ v)
-
-    if abs(abs(dot_uv) - 1.0) < 1e-9:
-        closest_on_first = p + u * float((q - p) @ u)
-        normal = q - closest_on_first
-        if float(npl.linalg.norm(normal)) <= 1e-9:
-            if fallback_x is not None:
-                normal = npl.asarray(fallback_x, dtype=float) - v * float(
-                    v @ fallback_x
-                )
-            if float(npl.linalg.norm(normal)) <= 1e-9:
-                normal = arbitrary_perpendicular(v)
+    delta = q - p
+    cross = npl.cross(u, v)
+    sine = float(npl.linalg.norm(cross))
+    precision = npl.finfo(float).eps
+    if sine <= 64 * precision:
+        # 平行或反平行时取第二轴的原点，共轴时延用上一帧的横轴
+        normal = delta - u * float(delta @ u)
+        if npl.linalg.norm(normal) <= EPS and fallback_x is not None:
+            normal = npl.asarray(fallback_x, dtype=float) - v * float(v @ fallback_x)
+        if npl.linalg.norm(normal) <= EPS:
+            normal = arbitrary_perpendicular(v)
         return q.copy(), normalize_vector(normal)
 
-    w0 = p - q
-    coefficient = npl.array([[1.0, -dot_uv], [dot_uv, -1.0]], dtype=float)
-    right = npl.array([-float(u @ w0), -float(v @ w0)], dtype=float)
-    s_value, t_value = npl.linalg.solve(coefficient, right)
-    closest_first = p + float(s_value) * u
-    closest_second = q + float(t_value) * v
-    normal = closest_second - closest_first
-    if float(npl.linalg.norm(normal)) <= 1e-9:
-        normal = npl.cross(u, v)
-    return closest_second, normalize_vector(normal)
+    # 直接求两个方向向量组成的 3x2 系统，避免正规方程使条件数平方
+    basis = npl.column_stack((u, -v))
+    try:
+        condition = float(npl.linalg.cond(basis))
+        distance, _, rank, _ = npl.linalg.lstsq(basis, delta, rcond=None)
+    except npl.linalg.LinAlgError as exc:
+        raise ToolError("公法线求解失败，请改用原生链") from exc
+    normal = cross / sine
+    separation = float(delta @ normal)
+    if separation < -EPS:
+        normal = -normal
+    residual = float(npl.linalg.norm(basis @ distance + cross / sine * separation - delta))
+    if (rank < 2 or not npl.isfinite(distance).all() or not math.isfinite(residual)
+            or residual > 1e-7 or condition * precision > 1e-7):
+        raise ToolError(
+            f"公法线病态，条件数 {condition:.3e}，重建残差 {residual:.3e} m，请改用原生链"
+        )
+    return q + distance[1] * v, normal
 
 
 def extract_standard_dh(relative: Any) -> Tuple[float, float, float, float]:
@@ -845,8 +932,10 @@ def extract_standard_dh(relative: Any) -> Tuple[float, float, float, float]:
             + math.cos(theta) * float(relative[1, 3])
         ),
     )
-    if structure_error > 1e-7:
-        raise ToolError(f"DH frame 构造失败，结构残差={structure_error:.3e}")
+    rebuilt = rz(theta) @ tz(d_value) @ tx(a_value) @ rx(alpha)
+    residual = float(require_numpy().abs(rebuilt - relative).max())
+    if not math.isfinite(residual) or max(structure_error, residual) > 1e-7:
+        raise ToolError(f"DH frame 构造失败，重建残差={residual:.3e}")
     return theta, d_value, a_value, alpha
 
 
@@ -860,10 +949,23 @@ def generate_standard_dh(session: Session) -> DhModel:
     frames: List[Optional[Any]] = [None] * (dof + 1)
     previous_x: Optional[Any] = None
 
+    diagnostics = []
     for index in range(1, dof):
-        origin, x_axis = common_normal_frame(
-            points[index - 1], axes[index - 1], points[index], axes[index], previous_x
-        )
+        pair = f"{active[index - 1].name} / {active[index].name}"
+        try:
+            origin, x_axis = common_normal_frame(
+                points[index - 1], axes[index - 1], points[index], axes[index], previous_x
+            )
+        except ToolError as exc:
+            raise ToolError(f"{pair} 建系失败: {exc}") from exc
+        # 远离实际机械臂的 DH 帧会放大单精度舍入误差
+        offset = float(npl.linalg.norm(origin - points[index]))
+        scale = float(npl.linalg.norm(points[index] - points[index - 1]))
+        if offset * math.sqrt(npl.finfo(npl.float32).eps) > max(scale, EPS):
+            diagnostics.append(
+                f"{pair} 近似平行，公法线偏移 {offset:.4g} m，"
+                f"float32 舍入尺度约 {offset * npl.finfo(npl.float32).eps:.3g} m，推荐原生链"
+            )
         frames[index] = make_frame(origin, x_axis, axes[index])
         previous_x = frames[index][:3, 0].copy()
 
@@ -886,7 +988,11 @@ def generate_standard_dh(session: Session) -> DhModel:
         current_frame = frames[index]
         assert previous_frame is not None and current_frame is not None
         relative = invert_transform(previous_frame) @ current_frame
-        theta, d_value, a_value, alpha = extract_standard_dh(relative)
+        try:
+            theta, d_value, a_value, alpha = extract_standard_dh(relative)
+        except ToolError as exc:
+            following = active[index].name if index < dof else session.tcp_link
+            raise ToolError(f"{joint.name} / {following}: {exc}") from exc
         entries.append(
             DhEntry(
                 joint_name=joint.name,
@@ -916,6 +1022,7 @@ def generate_standard_dh(session: Session) -> DhModel:
         note=(
             "由相邻 URDF 关节轴的公法线自动建立传统 DH frame，"
             "dh_sign=+1，因为各 DH 关节轴按 URDF axis 正方向建立"
+            + "".join(f"，{message}" for message in diagnostics)
         ),
     )
 
@@ -956,7 +1063,7 @@ def convert_standard_to_modified(standard: DhModel) -> DhModel:
         generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         note=(
             "采用 Craig MDH: A_i=Tx(a_{i-1})Rx(alpha_{i-1})Rz(theta_i)Tz(d_i)，"
-            "由已验证的传统 DH 表等价移项得到"
+            f"由传统 DH 表等价移项得到，{standard.note}"
         ),
     )
 
@@ -1013,14 +1120,15 @@ def sampling_bounds(
     for joint in active_joints:
         if joint.joint_type == "continuous":
             low, high = -math.pi, math.pi
-        elif joint.limit.lower is not None and joint.limit.upper is not None:
-            low, high = joint.limit.lower, joint.limit.upper
-        elif joint.joint_type == "prismatic":
-            low, high = -0.1, 0.1
         else:
-            low, high = -math.pi, math.pi
-        if high - low <= EPS:
-            low, high = low - 1e-3, high + 1e-3
+            radius = 0.1 if joint.joint_type == "prismatic" else math.pi
+            low, high = joint.limit.lower, joint.limit.upper
+            if low is None:
+                low = -radius if high is None else min(-radius, high - radius)
+            if high is None:
+                high = max(radius, low + radius)
+        if not math.isfinite(high - low) or high < low:
+            raise ToolError(f"关节 {joint.name} 的限位不能用于采样")
         lower.append(float(low))
         upper.append(float(high))
     return lower, upper
@@ -1034,10 +1142,13 @@ def reference_fk(session: Session, q_values: Sequence[float]) -> Any:
     )
 
 
-def model_fk(session: Session, model: DhModel, q_values: Sequence[float]) -> Any:
+def model_fk(
+    session: Session, model: DhModel | NativeModel, q_values: Sequence[float]
+) -> Any:
+    fk = native_fk if isinstance(model, NativeModel) else dh_fk
     return (
         as_np_matrix(session.external_base_transform)
-        @ dh_fk(model, q_values)
+        @ fk(model, q_values)
         @ as_np_matrix(session.external_tool_transform)
     )
 
@@ -1050,55 +1161,123 @@ def generate_joint_samples(
     samples: List[List[float]] = []
     zero_or_mid = []
     for low, high in zip(lower, upper):
-        zero_or_mid.append(0.0 if low <= 0.0 <= high else (low + high) * 0.5)
+        zero_or_mid.append(0.0 if low <= 0.0 <= high else low * 0.5 + high * 0.5)
     samples.append(zero_or_mid)
     while len(samples) < sample_count:
         samples.append([rng.uniform(low, high) for low, high in zip(lower, upper)])
     return samples
 
 
+def validation_samples(
+    active_joints: Sequence[UrdfJoint], sample_count: int, seed: int
+) -> List[List[float]]:
+    """原始随机序列不变，另覆盖逐轴两端、全轴极限与交错极限"""
+    if type(sample_count) is not int or sample_count < 1:
+        raise ToolError("FK 样本数必须为正整数")
+    samples = generate_joint_samples(active_joints, sample_count, seed)
+    lower, upper = sampling_bounds(active_joints)
+    boundary = [lower, upper]
+    for bounds in (lower, upper):
+        for index, value in enumerate(bounds):
+            q = samples[0].copy()
+            q[index] = value
+            boundary.append(q)
+    for parity in (0, 1):
+        boundary.append([lo if i % 2 == parity else hi
+                         for i, (lo, hi) in enumerate(zip(lower, upper))])
+    seen = {tuple(samples[0])}
+    for q in boundary:
+        if tuple(q) not in seen:
+            samples.append(q)
+            seen.add(tuple(q))
+    return samples
+
+
+def check_model_geometry(session: Session, model: DhModel | NativeModel) -> None:
+    active = session.active_joints
+    if not active or [(j.name, j.joint_type) for j in active] != [
+        (e.joint_name, e.joint_type) for e in model.entries
+    ]:
+        raise ToolError("模型轴序或类型与当前主动关节链不一致")
+    as_rigid_transform(model.model_base_transform)
+    as_rigid_transform(model.model_tool_transform)
+    if isinstance(model, NativeModel):
+        if model.convention != "native":
+            raise ToolError(f"未知原生约定 {model.convention}")
+        for native in model.entries:
+            as_rigid_transform(native.origin)
+            if len(native.axis) != 3 or not math.isclose(math.hypot(*native.axis), 1.0):
+                raise ToolError(f"关节 {native.joint_name} 的原生轴必须是单位向量")
+        return
+    if model.convention not in {"standard", "modified"}:
+        raise ToolError(f"未知 DH 约定 {model.convention}")
+    for entry in model.entries:
+        numeric = [entry.theta, entry.d, entry.a, entry.alpha, entry.q_offset, entry.dh_sign]
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in numeric):
+            raise ToolError(f"关节 {entry.joint_name} 的 DH 参数应为有限数")
+        if entry.dh_sign not in {-1.0, 1.0}:
+            raise ToolError(f"关节 {entry.joint_name} 的 dh_sign 应为 ±1")
+
+
 def validate_fk_model(
     session: Session,
-    model: DhModel,
+    model: DhModel | NativeModel,
     sample_count: int = 1000,
     seed: int = 20260726,
     position_tolerance_m: float = 1e-7,
     rotation_tolerance_rad: float = 1e-7,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> FkValidationResult:
     ensure_chain(session)
-    if sample_count < 1:
-        raise ToolError("FK 样本数必须大于 0")
-    samples = generate_joint_samples(session.active_joints, sample_count, seed)
+    revision = session.revision
+    session.fk_results.pop(model.convention, None)
+    if not all(math.isfinite(x) and x >= 0 for x in (position_tolerance_m, rotation_tolerance_rad)):
+        raise ToolError("FK 误差阈值须为非负有限数")
+    if cancelled and cancelled():
+        raise ToolError("验证已取消")
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    check_model_geometry(session, model)
+    samples = validation_samples(session.active_joints, sample_count, seed)
     position_errors: List[float] = []
     rotation_errors: List[float] = []
     for q_values in samples:
+        if session.revision != revision or (cancelled and cancelled()):
+            raise ToolError("验证已取消")
         reference = reference_fk(session, q_values)
         candidate = model_fk(session, model, q_values)
-        position_errors.append(float(np.linalg.norm(reference[:3, 3] - candidate[:3, 3])))  # type: ignore[union-attr]
-        rotation_errors.append(rotation_error_rad(reference, candidate))
+        distance = math.dist(reference[:3, 3], candidate[:3, 3])
+        angle = rotation_error_rad(reference, candidate)
+        if not math.isfinite(distance) or not math.isfinite(angle):
+            raise ToolError(f"{model.convention} 正运动学计算出现非有限数")
+        position_errors.append(distance)
+        rotation_errors.append(angle)
 
     max_position = max(position_errors)
     max_rotation = max(rotation_errors)
+    total = len(samples)
     result = FkValidationResult(
         convention=model.convention,
-        sample_count=sample_count,
+        sample_count=total,
         seed=seed,
         max_position_error_m=max_position,
-        mean_position_error_m=sum(position_errors) / len(position_errors),
-        rms_position_error_m=math.sqrt(
-            sum(value * value for value in position_errors) / len(position_errors)
-        ),
+        mean_position_error_m=sum(position_errors) / total,
+        rms_position_error_m=math.hypot(*position_errors) / math.sqrt(total),
         max_rotation_error_rad=max_rotation,
-        mean_rotation_error_rad=sum(rotation_errors) / len(rotation_errors),
-        rms_rotation_error_rad=math.sqrt(
-            sum(value * value for value in rotation_errors) / len(rotation_errors)
-        ),
+        mean_rotation_error_rad=sum(rotation_errors) / total,
+        rms_rotation_error_rad=math.hypot(*rotation_errors) / math.sqrt(total),
         position_tolerance_m=position_tolerance_m,
         rotation_tolerance_rad=rotation_tolerance_rad,
-        passed=max_position <= position_tolerance_m
-        and max_rotation <= rotation_tolerance_rad,
+        passed=max_position <= position_tolerance_m and max_rotation <= rotation_tolerance_rad,
         validated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        max_position_q=samples[position_errors.index(max_position)],
+        max_rotation_q=samples[rotation_errors.index(max_rotation)],
+        boundary_count=total - sample_count,
+        revision=revision,
+        source_sha256=ensure_model(session).source_sha256,
     )
+    if session.revision != revision or (cancelled and cancelled()):
+        raise ToolError("验证已取消")
     session.fk_results[model.convention] = result
     return result
 
@@ -1127,23 +1306,31 @@ def solve_numeric_ik(
         npl.asarray(seed_values, dtype=float), lower_array, upper_array
     )
 
-    def residual(q_values: Any) -> Any:
+    # 固定在同一上下限的轴保持原值，避免人为放宽限位
+    free = upper_array > lower_array
+
+    def residual(values: Any) -> Any:
+        q_values = seed_array.copy()
+        q_values[free] = values
         return pose_residual(fk_function(q_values), target)
 
-    solution = least_squares(
-        residual,
-        seed_array,
-        bounds=(lower_array, upper_array),
-        method="trf",
-        max_nfev=max_evaluations,
-        xtol=1e-11,
-        ftol=1e-11,
-        gtol=1e-11,
-    )
-    solved_transform = fk_function(solution.x)
+    solved = seed_array.copy()
+    if free.any():
+        solution = least_squares(
+            residual,
+            seed_array[free],
+            bounds=(lower_array[free], upper_array[free]),
+            method="trf",
+            max_nfev=max_evaluations,
+            xtol=1e-11,
+            ftol=1e-11,
+            gtol=1e-11,
+        )
+        solved[free] = solution.x
+    solved_transform = fk_function(solved)
     position_error = float(npl.linalg.norm(solved_transform[:3, 3] - target[:3, 3]))
     rotation_error = rotation_error_rad(target, solved_transform)
-    return solution.x, position_error, rotation_error
+    return solved, position_error, rotation_error
 
 
 def validate_ik_backends(
@@ -1156,6 +1343,11 @@ def validate_ik_backends(
 ) -> IkValidationResult:
     ensure_chain(session)
     require_scipy()
+    session.ik_result = None
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    if not all(math.isfinite(x) and x >= 0 for x in (position_tolerance_m, rotation_tolerance_rad)):
+        raise ToolError("IK 误差阈值须为非负有限数")
     if sample_count < 1:
         raise ToolError("IK 样本数必须大于 0")
     lower, upper = sampling_bounds(session.active_joints)
@@ -1166,9 +1358,11 @@ def validate_ik_backends(
         "URDF": lambda q: reference_fk(session, q),
     }
     for convention in selected_conventions:
-        model = session.dh_models.get(convention)
+        model = (generate_native_model(session) if convention == "native"
+                 else session.dh_models.get(convention))
         if model is None:
             raise ToolError(f"未找到 {convention} DH 模型")
+        check_model_geometry(session, model)
         backend_functions[convention] = lambda q, current=model: model_fk(
             session, current, q
         )
@@ -1186,9 +1380,12 @@ def validate_ik_backends(
                 min(high, max(low, value + rng.uniform(-0.2, 0.2) * span))
             )
         for name, fk_function in backend_functions.items():
-            _, position_error, rotation_error = solve_numeric_ik(
+            solved, position_error, rotation_error = solve_numeric_ik(
                 fk_function, target, seed_values, lower, upper
             )
+            replay = reference_fk(session, solved)
+            position_error = max(position_error, math.dist(replay[:3, 3], target[:3, 3]))
+            rotation_error = max(rotation_error, rotation_error_rad(target, replay))
             accumulators[name]["position"].append(position_error)
             accumulators[name]["rotation"].append(rotation_error)
             if (
@@ -1221,8 +1418,8 @@ def validate_ik_backends(
         rotation_tolerance_rad=rotation_tolerance_rad,
         backend_results=results,
         note=(
-            "IK 使用同一数值 least-squares 求解器和相近初值，比较的是各模型能否收敛到同一目标位姿，"
-            "机械臂可能存在多解，因此不同后端求得的关节角不要求逐项完全相同"
+            "IK 使用相同的有界最小二乘求解器和初值，"
+            "各解须在求解模型和原始 URDF 上同时满足目标位姿误差要求"
         ),
         validated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
     )
@@ -1303,7 +1500,7 @@ def prompt_choice(
 ) -> int:
     print(title)
     for index, option in enumerate(options, start=1):
-        marker = "（默认）" if default_index == index - 1 else ""
+        marker = " · 默认" if default_index == index - 1 else ""
         print(f"  {index}. {option}{marker}")
     default = default_index + 1 if default_index is not None else None
     return prompt_int("请选择", default, 1, len(options)) - 1
@@ -1360,7 +1557,7 @@ def menu_select_urdf(session: Session) -> None:
     found = discover_files(Path.cwd(), "*.urdf")
     mode = prompt_choice(
         "文件选择方式",
-        [f"从当前目录发现的文件中选择（{len(found)} 个）", "手动输入 URDF 路径"],
+        [f"从当前目录发现的 {len(found)} 个文件中选择", "手动输入 URDF 路径"],
         0 if found else 1,
     )
     if mode == 0 and found:
@@ -1427,18 +1624,18 @@ def show_chain(session: Session) -> None:
         else:
             print(f"  axis local: {format_vec(joint.axis)}")
             print(f"  axis in base at q=0: {format_vec(axis)}")
-        print("  T_base_to_child_zero:")
+        print("  T_base_to_child_zero")
         print(format_matrix(as_matrix4(transform)))
 
 
 def print_dh_model(model: DhModel) -> None:
-    title = "传统 DH" if model.convention == "standard" else "Craig 改进 DH（MDH）"
+    title = "传统 DH" if model.convention == "standard" else "Craig 改进 DH"
     print_header(title)
     print(f"来源: {model.source}")
     print(f"说明: {model.note}")
-    print("模型 base transform:")
+    print("模型 base transform")
     print(format_matrix(model.model_base_transform))
-    print("模型 tool transform:")
+    print("模型 tool transform")
     print(format_matrix(model.model_tool_transform))
     print(
         "\n序号  joint        theta          d              a              alpha          q_offset       sign"
@@ -1452,12 +1649,14 @@ def print_dh_model(model: DhModel) -> None:
 
 
 def print_fk_result(result: FkValidationResult) -> None:
-    name = "传统 DH" if result.convention == "standard" else "改进 DH（MDH）"
+    name = {"standard": "传统 DH", "modified": "Craig MDH", "native": "原生链"}[result.convention]
     print(f"\n{name} FK 验证: {'通过' if result.passed else '未通过'}")
-    print(f"  样本数: {result.sample_count}，随机种子: {result.seed}")
+    print(f"  样本数: {result.sample_count}，含 {result.boundary_count} 组边界样本，随机种子: {result.seed}")
     print(f"  最大位置误差: {result.max_position_error_m:.6e} m")
+    print(f"  最差位置对应 q = {format_vec(result.max_position_q)}")
     print(f"  平均位置误差: {result.mean_position_error_m:.6e} m")
     print(f"  最大姿态误差: {result.max_rotation_error_rad:.6e} rad")
+    print(f"  最差姿态对应 q = {format_vec(result.max_rotation_q)}")
     print(f"  平均姿态误差: {result.mean_rotation_error_rad:.6e} rad")
     print(
         f"  判定阈值: position <= {result.position_tolerance_m:.3e} m，"
@@ -1470,7 +1669,7 @@ def menu_auto_generate_dh(session: Session) -> None:
     print_header("从 URDF 自动生成 DH/MDH")
     choice = prompt_choice(
         "生成类型",
-        ["同时生成传统 DH 与改进 DH（推荐）", "只生成传统 DH", "只生成改进 DH"],
+        ["同时生成传统 DH 与改进 DH", "只生成传统 DH", "只生成改进 DH"],
         0,
     )
     standard = generate_standard_dh(session)
@@ -1482,6 +1681,7 @@ def menu_auto_generate_dh(session: Session) -> None:
         session.dh_models["modified"] = convert_standard_to_modified(standard)
     else:
         session.dh_models.pop("modified", None)
+    session.revision += 1
     session.fk_results.clear()
     session.ik_result = None
     print("自动生成完成")
@@ -1519,7 +1719,7 @@ def menu_view_or_edit_dh(session: Session) -> None:
     convention = conventions[
         prompt_choice(
             "选择模型",
-            ["传统 DH" if c == "standard" else "改进 DH（MDH）" for c in conventions],
+            ["传统 DH" if c == "standard" else "Craig 改进 DH" for c in conventions],
         )
     ]
     model = session.dh_models[convention]
@@ -1533,10 +1733,13 @@ def menu_view_or_edit_dh(session: Session) -> None:
         choice = prompt_choice("选择关节", options)
         if choice == len(model.entries):
             break
-        edit_dh_entry(model.entries[choice])
+        edited = DhEntry(**asdict(model.entries[choice]))
+        edit_dh_entry(edited)
+        model.entries[choice] = edited
+        session.revision += 1
         model.source = "AUTO_THEN_MANUAL_EDIT"
         model.note += "，参数已被人工修改"
-        session.fk_results.pop(convention, None)
+        session.fk_results.clear()
         session.ik_result = None
         print_dh_model(model)
 
@@ -1544,14 +1747,15 @@ def menu_view_or_edit_dh(session: Session) -> None:
 def run_fk_validation(
     session: Session, conventions: Sequence[str], sample_count: int
 ) -> None:
-    print_header("URDF FK 与 DH/MDH FK 精度比较")
+    print_header("各模型与 URDF 的正运动学精度比较")
     seed = prompt_int("随机种子", 20260726, 0)
     position_tolerance = float(prompt_float("最大允许位置误差（m）", 1e-7))
     rotation_tolerance = float(prompt_float("最大允许姿态误差（rad）", 1e-7))
     for convention in conventions:
-        model = session.dh_models.get(convention)
+        model = (generate_native_model(session) if convention == "native"
+                 else session.dh_models.get(convention))
         if model is None:
-            continue
+            raise ToolError(f"未找到 {convention} 模型")
         result = validate_fk_model(
             session,
             model,
@@ -1583,20 +1787,18 @@ def print_ik_result(result: IkValidationResult) -> None:
 
 def menu_validate_current(session: Session) -> None:
     ensure_chain(session)
-    if not session.dh_models:
-        if prompt_yes_no("当前没有 DH/MDH，是否先自动生成", True):
-            menu_auto_generate_dh(session)
-            return
-        raise ToolError("没有可验证的 DH/MDH")
+    if not session.dh_models and prompt_yes_no("是否先自动生成 DH/MDH，选择否可单独验证原生链", True):
+        menu_auto_generate_dh(session)
+        return
     mode = prompt_choice("验证内容", ["只验证 FK", "验证 FK + 数值 IK"], 0)
-    conventions = list(session.dh_models)
-    model_choice = prompt_choice(
-        "选择模型",
-        ["验证当前全部 DH/MDH"]
-        + ["传统 DH" if c == "standard" else "改进 DH（MDH）" for c in conventions],
-        0,
-    )
-    selected = conventions if model_choice == 0 else [conventions[model_choice - 1]]
+    selected = [*session.dh_models, "native"]
+    if len(selected) > 1:
+        names = {"standard": "传统 DH", "modified": "Craig MDH", "native": "原生链"}
+        choice = prompt_choice(
+            "选择模型", ["验证当前全部模型"] + [names[c] for c in selected], 0
+        )
+        if choice > 0:
+            selected = [selected[choice - 1]]
     sample_count = prompt_int("FK 随机样本数", 1000, 1, 100000)
     run_fk_validation(session, selected, sample_count)
     if mode == 1:
@@ -1717,7 +1919,7 @@ def menu_transmission_direction_only(session: Session) -> None:
             prompt_transmission_direction(session.transmission[choice])
         elif choice == count:
             for entry in session.transmission:
-                print(f"\n--- {entry.joint_name} ---")
+                print(f"\n关节 {entry.joint_name}")
                 prompt_transmission_direction(entry)
         elif choice == count + 1:
             show_transmission(session)
@@ -1738,7 +1940,7 @@ def menu_transmission_full(session: Session) -> None:
             edit_transmission(session.transmission[choice], count - 1)
         elif choice == count:
             for entry in session.transmission:
-                print(f"\n--- {entry.joint_name} ---")
+                print(f"\n关节 {entry.joint_name}")
                 edit_transmission(entry, count - 1)
         elif choice == count + 1:
             show_transmission(session)
@@ -1756,7 +1958,7 @@ def menu_transmission(session: Session) -> None:
 
     print_header("配置关节—执行器映射 Transmission")
     print("direction 无法仅凭 URDF 确认，必须结合真机低速点动或外部测量")
-    print("只需要修正电机安装正反方向时，可直接进入‘仅配置 direction’")
+    print("只需要修正电机安装正反方向时，可直接进入方向配置")
 
     while True:
         choice = prompt_choice(
@@ -1818,7 +2020,7 @@ def prompt_transform(name: str, current: Matrix4) -> Matrix4:
                     continue
                 matrix.append(row)
                 break
-        as_np_matrix(matrix)
+        as_rigid_transform(matrix)
         return matrix
     if mode == 2:
         return identity4()
@@ -1829,12 +2031,11 @@ def menu_external_transforms(session: Session) -> None:
     ensure_chain(session)
     print_header("配置链外附加 base/tool transform")
     print("这些矩阵位于 URDF 选链之外，自动 DH 自己还会生成 model_base/model_tool")
-    session.external_base_transform = prompt_transform(
-        "外部 base transform", session.external_base_transform
-    )
-    session.external_tool_transform = prompt_transform(
-        "外部 tool transform", session.external_tool_transform
-    )
+    base = prompt_transform("外部 base transform", session.external_base_transform)
+    tool = prompt_transform("外部 tool transform", session.external_tool_transform)
+    session.external_base_transform = base
+    session.external_tool_transform = tool
+    session.revision += 1
     session.fk_results.clear()
     session.ik_result = None
 
@@ -1872,32 +2073,24 @@ def validate_session(session: Session) -> List[str]:
                         f"关节 {joint.name} 的 {field_name}={value:.8g} rad 异常，可能误填 degree"
                     )
 
+    for label, transform in (("基座", session.external_base_transform),
+                             ("工具", session.external_tool_transform)):
+        try:
+            as_rigid_transform(transform)
+        except ToolError as exc:
+            errors.append(f"外部{label}变换无效: {exc}")
     if not session.dh_models and active_names:
         warnings.append("尚未自动生成 DH/MDH")
     for convention, model in session.dh_models.items():
-        if [entry.joint_name for entry in model.entries] != active_names:
-            errors.append(f"{convention} DH 表与当前主动关节链不一致")
         try:
-            as_np_matrix(model.model_base_transform)
-            as_np_matrix(model.model_tool_transform)
+            if model.convention != convention:
+                raise ToolError("约定与模型标识不一致")
+            check_model_geometry(session, model)
         except ToolError as exc:
-            errors.append(f"{convention} DH 模型矩阵无效: {exc}")
-        for entry in model.entries:
-            numeric = [
-                entry.theta,
-                entry.d,
-                entry.a,
-                entry.alpha,
-                entry.q_offset,
-                entry.dh_sign,
-            ]
-            if not all(math.isfinite(value) for value in numeric):
-                errors.append(f"{convention} DH 的 {entry.joint_name} 存在非有限数")
-            if entry.dh_sign not in {-1.0, 1.0}:
-                errors.append(f"{convention} DH 的 {entry.joint_name} dh_sign 非 ±1")
+            errors.append(f"{convention} 模型无效: {exc}")
         result = session.fk_results.get(convention)
-        if result is None:
-            warnings.append(f"{convention} DH 尚未执行随机 FK 精度验证")
+        if result is None or result.revision != session.revision:
+            warnings.append(f"{convention} DH 尚未执行当前版本的 FK 精度验证")
         elif not result.passed:
             errors.append(
                 f"{convention} DH FK 验证未通过：最大位置误差={result.max_position_error_m:.3e} m，"
@@ -2000,7 +2193,7 @@ def build_report(session: Session) -> str:
     add(f"机器人名称(robot_name) = {model.robot_name}")
     add(f"基座 link(base_link) = {session.base_link}")
     add(f"末端 link(tcp_link) = {session.tcp_link}")
-    add(f"串联链 joint 总数 = {len(session.chain)}（包含 fixed joint）")
+    add(f"串联链 joint 总数（包含 fixed joint） = {len(session.chain)}")
     add(f"主动自由度 DOF = {len(session.active_joints)}")
     add("")
     add("[坐标语义]")
@@ -2049,7 +2242,7 @@ def build_report(session: Session) -> str:
     add("")
 
     for convention in ("standard", "modified"):
-        title = "传统 DH" if convention == "standard" else "Craig 改进 DH（MDH）"
+        title = "传统 DH" if convention == "standard" else "Craig 改进 DH"
         add(f"[{title}]")
         dh_model = session.dh_models.get(convention)
         if dh_model is None:
@@ -2079,6 +2272,9 @@ def build_report(session: Session) -> str:
         else:
             add(f"FK 验证状态 = {'通过' if fk_result.passed else '未通过'}")
             add(f"FK 样本数 = {fk_result.sample_count}")
+            add(f"其中边界样本数 = {fk_result.boundary_count}")
+            add(f"最差位置对应 q = {format_vec(fk_result.max_position_q)}")
+            add(f"最差姿态对应 q = {format_vec(fk_result.max_rotation_q)}")
             add(f"最大位置误差 = {fk_result.max_position_error_m:.12e} m")
             add(f"平均位置误差 = {fk_result.mean_position_error_m:.12e} m")
             add(f"最大姿态误差 = {fk_result.max_rotation_error_rad:.12e} rad")
@@ -2202,7 +2398,7 @@ def choose_txt_report() -> Path:
     found = discover_files(Path.cwd(), "*.txt")
     mode = prompt_choice(
         "TXT 选择方式",
-        [f"从当前目录发现的 TXT 中选择（{len(found)} 个）", "手动输入 TXT 路径"],
+        [f"从当前目录发现的 {len(found)} 个 TXT 中选择", "手动输入 TXT 路径"],
         0 if found else 1,
     )
     if mode == 0 and found:
