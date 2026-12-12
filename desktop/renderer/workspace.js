@@ -37,8 +37,12 @@ export function menu(anchor, content) {
   const r = anchor.getBoundingClientRect()
   const x = r.left > innerWidth / 2 ? r.right - popup.offsetWidth : r.left
   const y = r.bottom + 6
-  popup.style.left = clamp(x, 8, innerWidth - popup.offsetWidth - 8) + 'px'
-  popup.style.top = clamp(y, 8, innerHeight - popup.offsetHeight - 8) + 'px'
+  const left = clamp(x, 8, innerWidth - popup.offsetWidth - 8)
+  const top = y + popup.offsetHeight > innerHeight - 8 && r.top > popup.offsetHeight + 14
+    ? r.top - popup.offsetHeight - 6 : clamp(y, 8, innerHeight - popup.offsetHeight - 8)
+  popup.style.left = left + 'px'
+  popup.style.top = top + 'px'
+  popup.style.transformOrigin = `${clamp(r.left+r.width/2-left, 0, popup.offsetWidth)}px ${top < r.top ? 'bottom' : 'top'}`
   popup.querySelector('button:not(:disabled)')?.focus({ preventScroll: true })
 }
 
@@ -99,6 +103,15 @@ export class Workspace {
     }
     system.onchange = () => this.applyTheme()
     $('#search').onclick = () => this.search()
+    document.addEventListener('pointerdown', () => doc.classList.remove('keyboard'), true)
+    document.addEventListener('keydown', () => doc.classList.add('keyboard'), true)
+    $('#menu').onkeydown = e => {
+      if (!['ArrowUp','ArrowDown'].includes(e.key)) return
+      e.preventDefault()
+      const controls = all('#menu :is(button,input):enabled')
+      const offset = e.key === 'ArrowDown' ? 1 : -1
+      controls.at((controls.indexOf(e.target) + offset) % controls.length)?.focus()
+    }
     $('#back').onclick = () => this.travel(-1)
     $('#forward').onclick = () => this.travel(1)
     $('#compare').onclick = () => this.showDock($('#refDock').hidden)
@@ -144,11 +157,12 @@ export class Workspace {
   grip(el, dimension) {
     el.ondblclick = () => { delete this.prefs[dimension()]; this.layout(); this.save() }
     el.onpointerdown = e => {
-      if (e.button !== 0) return
+      if (e.button !== 0 || !e.isPrimary) return
       const key = dimension()
       const size = el.parentElement.getBoundingClientRect()[key === 'height' ? 'height' : 'width']
       el.setPointerCapture(e.pointerId)
       el.onpointermove = m => {
+        if (m.pointerId !== e.pointerId) return
         const delta = key === 'height' ? e.clientY - m.clientY : key === 'rail' ? m.clientX - e.clientX : e.clientX - m.clientX
         this.prefs[key] = size + delta
         this.layout()
@@ -190,6 +204,11 @@ export class Workspace {
     const visible = p.visible[this.current] ?? (!this.phone && this.current !== 'settings')
     $('#refDock').hidden = !visible
     $('#compare').setAttribute('aria-pressed', visible)
+    const panelIcon = this.bottom && !this.phone ? 'panel-bottom' : 'panel-right'
+    if ($('#compare').dataset.icon !== panelIcon) {
+      $('#compare svg').outerHTML = icon(panelIcon,16)
+      $('#compare').dataset.icon = panelIcon
+    }
     $('#stage').classList.toggle('bottom', this.bottom)
     $('#stage').classList.toggle('full', visible && !!this.full)
     doc.style.setProperty('--dock-w', clamp(p.width ?? width * .34, 355, width - 480) + 'px')
@@ -208,6 +227,7 @@ export class Workspace {
   }
 
   nav() {
+    const before = $('#rail .navrow.active')?.getBoundingClientRect()
     const item = key => {
       const active = key === this.current, expanded = this.prefs.expanded.includes(key)
       const kids = children(key)
@@ -218,6 +238,11 @@ export class Workspace {
     }
     html('#navigation', `<div class="rail-label">模型</div>${['files','chain','layers'].map(item).join('')}
       <div class="rail-label">工作区</div>${item('convert')}${item('mcu')}`)
+    const active = $('#rail .navrow.active')
+    if (active && before?.height && !this.narrow) {
+      const delta = before.top - active.getBoundingClientRect().top
+      active.style.setProperty('--row-from', clamp(delta, -60, 60) + 'px')
+    }
     $('#railfoot button').classList.toggle('active', this.current === 'settings')
     $('#back').disabled = this.cursor <= 0
     $('#forward').disabled = this.cursor === this.history.length - 1
@@ -254,11 +279,16 @@ export class Workspace {
   }
 
   search() {
+    $('#menu').hidePopover()
     const list = Object.entries(pages).map(([id, [name, symbol, hint]]) =>
       ({ name, symbol, hint: hint || '工作区', run: () => this.go(id) }))
     this.getAxes().forEach((joint,i) => list.push({
       name: 'J' + (i+1) + '　' + joint.name, symbol: 'focus', hint: joint.child,
-      run: () => { this.go('params'); this.select(i) }
+      run: () => {
+        this.go('params')
+        this.select(i)
+        if (this.phone) $('#page [aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
+      }
     }))
     panel('搜索功能', `<input id="query" placeholder="输入功能、关节或连杆名称" aria-label="搜索功能与关节" autofocus><div id="results"></div>`)
     const input = $('#query')

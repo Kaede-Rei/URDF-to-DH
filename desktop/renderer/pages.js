@@ -146,7 +146,7 @@ export function params(s) {
     return row(i,selected,axisName(axes[i],i) + cells(values))
   })
   return heading('运动学参数',save) + conversionTools(s) +
-    `<div class="between context">${go('chain',esc(selection.base)+'　→　'+esc(selection.tip))}<button class="ghost" data-page="accuracy" id="quality"></button></div>
+    `<div class="between context"><button class="ghost" data-page="chain" title="选择运动链">${esc(selection.base)}　→　${esc(selection.tip)}${icon('chevron-down',13)}</button><button class="ghost" data-page="accuracy" id="quality"></button></div>
     ${table(['关节',...cols],rows)}
     <div id="limits">${range(s,selected)}</div>
     <div class="between actions"><button data-page="frames">${icon('axis-3d')}坐标变换</button>${go('device','执行器配置')}</div>`
@@ -177,7 +177,7 @@ export function accuracy(s) {
   const r = s.validation
   return heading('精度验证', `<button id="rerun">${icon(s.validating ? 'x' : 'refresh-cw')}${s.validating?'取消验证':'重新验证'}</button>`) +
     `<div class="between context">${go('params',conventions[s.convention])}<strong class="${r ? r.passed ? 'good' : 'bad' : ''}">${quality(s)}</strong></div>` +
-    (r ? metrics(r) + `<p>${r.sample_count-r.boundary_count} 组基准姿态与 ${r.boundary_count} 组边界姿态，种子 ${r.seed}<br>允许误差　${r.position_tolerance_m} m　/　${r.rotation_tolerance_rad} rad</p>
+    (r ? metrics(r) + `<p>${r.sample_count-r.boundary_count} 组基准姿态与 ${r.boundary_count} 组边界姿态，种子 ${r.seed}<br>双精度容差　${r.position_tolerance_m} m　/　${r.rotation_tolerance_rad} rad</p>
     <div class="row wrap"><button data-replay="max_position_q">${icon('rewind')}回放最大位置差</button><button data-replay="max_rotation_q">${icon('rewind')}回放最大姿态差</button></div>` :
     '<p>验证通过后可导出模型</p>') + `<div id="matrices">${matrices(s)}</div>`
 }
@@ -185,8 +185,9 @@ export function accuracy(s) {
 export function delivery(s,status) {
   return heading('模型导出',save) + stat('源文件',s.model.file) +
     stat('运动链',s.selection.base+' → '+s.selection.tip) + stat('约定',conventions[s.convention]) +
-    stat('验证状态',quality(s)) + stat('执行器映射',status.confirmed ? '导出时复核' : '仅导出几何模型') +
+    stat('验证状态',quality(s)) + stat('执行器映射',status.confirmed ? status.exported ? '已写入双向映射' : '导出时复核' : '仅导出几何模型') +
     stat('单精度检查',status.blocked ? '请检查执行器配置' : !status.checked ? '导出时检查' : status.float32.passed ? '符合预算' : '未设置预算') +
+    (status.exported ? `<div class="between stat"><span>最近导出</span><button class="ghost" id="report">${icon('file-check')}查看复算结果${icon('chevron-right',15)}</button></div>` : '') +
     `<div class="between actions">${go('accuracy','精度验证')}${go('device','执行器配置')}</div>
       <h2>ZIP 内容</h2>` + stat('C99 正运动学','arm_model.h　arm_model.c') + stat('模型与文件摘要','model.json') +
     stat('误差与复算样本','validation.json') + '<p>按模型轴序传入 m 或 rad，调用 arm_fk 计算末端位姿，导出后可将 ZIP 拖入工作台复验</p>'
@@ -198,5 +199,7 @@ export function bundleInfo({file,bundle}, saved) {
     stat(esc(m.robot_name),conventions[m.convention]+'　·　'+m.dof+' 轴') +
     stat('运动链',m.base_link+' → '+m.tcp_link) + stat('SHA-256',m.source_sha256) +
     `<p>${m.confirmed ? '包含执行器双向映射' : '仅含几何模型'}，将 arm_model.c 和 arm_model.h 加入固件工程，调用 arm_fk 复算</p>
-    <h2>主机单精度仿真</h2>${metrics(bundle.validation.float32)}<p>板端耗时、占用和精度待验证</p>`
+    <h2>主机单精度仿真</h2>${metrics(bundle.validation.float32)}
+    <p>${m.budget ? `${bundle.validation.float32.passed ? '符合' : '超过'}单精度预算　${esc(m.budget.position_m)} m　/　${esc(m.budget.rotation_rad)} rad` :
+      '未指定单精度预算，仅报告仿真误差'}<br>板端耗时、占用和精度待验证</p>`
 }

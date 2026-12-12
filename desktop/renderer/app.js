@@ -3,7 +3,7 @@ import { PosePanel } from './pose.js'
 import { DevicePage } from './device.js'
 import { solvePosition } from './ik.js'
 import { Workspace, menu, panel, directory } from './workspace.js'
-import { $, all, html, icon, escape } from './icons.js'
+import { $, all, html, icon, escape, messageOf } from './icons.js'
 import * as pages from './pages.js'
 
 const api = window.workbench
@@ -38,7 +38,7 @@ function notify(message, duration = 4500) {
   if (duration) timer = setTimeout(() => { $('#toast').hidden = true }, duration)
 }
 function fail(error) {
-  const message = String(error?.message || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+  const message = messageOf(error)
   if (message.includes('URDF 源文件') && state.selection) {
     state.validation = null
     updateValidation()
@@ -69,6 +69,7 @@ function controls() {
     const reason = exportBlock()
     button.disabled = !!reason
     button.title = reason || '保存模型包 · Ctrl+S'
+    button.lastChild.nodeValue = state.saving ? '导出中' : '导出模型'
   }
   $('#status span').textContent = state.lost ? '服务已退出' : state.saving ? '写入复算' : state.loading ? '加载中' : '离线计算'
   $('#status').classList.toggle('error',state.lost)
@@ -88,7 +89,8 @@ function render() {
   let markup = ''
   if (dir) markup = dir
   else if (key === 'settings') markup = pages.settings(workspace.prefs)
-  else if (!state.model || key === 'files') markup = pages.files(state.model)
+  else if (!state.model && key !== 'files') markup = '<h1>运动学参数</h1><p>正在载入模型</p>'
+  else if (key === 'files') markup = pages.files(state.model)
   else if (key === 'layers') markup = pages.resources(state)
   else if (key === 'chain' || !state.selection) markup = pages.chainPage(state)
   else if (key === 'params') markup = pages.params(state)
@@ -107,6 +109,8 @@ function selectAxis(i) {
   device.select(i)
   for (const el of all('[data-axis-id]')) el.setAttribute('aria-selected',+el.dataset.axisId === i)
   if ($('#limits')) html('#limits',pages.range(state,i))
+  const row = $('#page tr[aria-selected=true]')
+  if (row && !workspace.phone) row.scrollIntoView({block:'nearest'})
 }
 
 async function loadMeshes() {
@@ -131,6 +135,8 @@ function invalidateSelection(base) {
 
 async function openModel(request,restore = false) {
   if (busy()) return
+  $('#panel').close()
+  $('#menu').hidePopover()
   state.loading = true
   controls()
   try {
@@ -157,6 +163,10 @@ async function openModel(request,restore = false) {
     } : null),!!previous)
     workspace.go(!state.selection ? 'chain' : previous ? workspace.current : 'params')
     await geometry
+    document.body.classList.add('loaded')
+  } catch (error) {
+    if (!state.model) workspace.go('files')
+    throw error
   } finally { state.loading = false; controls() }
 }
 
@@ -169,6 +179,10 @@ async function choose(base,tip,initial = null,restore = false) {
     return workspace.go('chain')
   }
   if (state.selection?.base === base && state.selection.tip === tip) return
+  if (state.validating) {
+    ++validationId
+    state.validating = false
+  }
   const current = new Map(state.axes.map((ax,i) => [ax.name,state.q[i]]))
   state.loading = true
   controls()
@@ -195,6 +209,7 @@ async function choose(base,tip,initial = null,restore = false) {
   } catch (error) {
     render()
     fail(error)
+    if (state.selection && !state.validation && !state.lost) validate()
   } finally { state.loading = loading; controls() }
 }
 
@@ -267,7 +282,10 @@ async function save() {
   controls()
   try {
     const result = await api.save({ revision:state.model.revision,convention:state.convention,...options })
-    if (result) panel('模型已导出',pages.bundleInfo({file:result.file,bundle:result},true))
+    if (result) {
+      device.recordExport(result)
+      panel('模型已导出',pages.bundleInfo({file:result.file,bundle:result},true))
+    }
   } finally { state.saving = false; controls() }
 }
 
@@ -319,6 +337,10 @@ document.addEventListener('click',async e => {
   const data = el.dataset
   if (data.file) return openModel(api[data.file],data.file === 'reload')
   if (el.id === 'export') return save()
+  if (el.id === 'report') {
+    const bundle = device.status().exported
+    if (bundle) panel('最近导出结果',pages.bundleInfo({file:bundle.file,bundle},true))
+  }
   if (data.axisId != null) selectAxis(+data.axisId)
   if (data.tip) return choose(state.base,data.tip)
   if (data.theme) {

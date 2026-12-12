@@ -100,15 +100,21 @@ button,select,summary { cursor: pointer; user-select: none }
 button {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   padding: 0 12px; height: 35px; white-space: nowrap; font-weight: 500;
-  box-shadow: var(--shadow); transition: background .16s var(--out), color .16s var(--out), transform .16s var(--out);
+  box-shadow: var(--shadow); transition: background .16s var(--out), color .16s var(--out), scale .16s var(--out);
 }
-button:enabled:hover, select:enabled:hover { background: color-mix(in srgb,var(--surface) 80%,var(--ink) 5%) }
-button:enabled:active { transform: scale(.97) }
+button:enabled:active { scale: .97 }
+.keyboard button:enabled:active,.reduced button:enabled:active { scale: 1 }
 button:disabled, input:disabled, select:disabled { cursor: default; opacity: .36 }
 button.ghost { background: transparent; box-shadow: none; border-color: transparent; padding: 0 8px }
-button.ghost:enabled:hover { background: var(--hover) }
+
 button.primary { background: var(--brand-solid); color: var(--accent-text); border: none; padding: 0 16px }
-button.primary:enabled:hover { background: color-mix(in srgb,var(--brand-solid) 87%,var(--ink)) }
+@media (hover: hover) and (pointer: fine) {
+  button:enabled:hover, select:enabled:hover { background: color-mix(in srgb,var(--surface) 80%,var(--ink) 5%) }
+  button.ghost:enabled:hover { background: var(--hover) }
+  button.primary:enabled:hover { background: color-mix(in srgb,var(--brand-solid) 87%,var(--ink)) }
+  [data-axis-id]:hover { background: var(--hover) }
+  #viewTools button:hover { background: var(--surface) }
+}
 button.square { width: 32px; height: 32px; padding: 0; flex: none }
 :focus-visible { outline: 2px solid var(--brand-solid); outline-offset: -2px }
 ::selection { background: var(--brand-border); color: var(--ink) }
@@ -119,6 +125,7 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
 #bar { height: 56px; padding: 0 13px 0 15px; gap: 7px; border-bottom: 1px solid var(--edge); background: color-mix(in srgb,var(--surface) 17%,transparent) }
 #brand { display: flex; align-items: center; gap: 9px; margin-right: 4px; font: 16px Maple,var(--mono); white-space: nowrap }
 #brand img { width: 34px; height: 34px }
+[data-theme=light] #brand img { filter: brightness(.86) saturate(1.32) }
 #bar .square,#status { color: var(--second) }
 #open { padding: 0 4px; gap: 9px; min-width: 0 }
 #robot { overflow: hidden; text-overflow: ellipsis; max-width: 27vw }
@@ -132,10 +139,14 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
 #navigation { padding: 14px 11px 12px 13px; overflow-y: auto; flex: 1 }
 .rail-label { font-size: 13px; color: var(--muted); margin: 0 9px 7px }
 .navrow + .rail-label { margin-top: 18px }
-.navrow { display: flex; border-radius: 8px; margin-bottom: 3px; align-items: center; color: var(--ink) }
+.navrow { position: relative; display: flex; border-radius: 8px; margin-bottom: 3px; align-items: center; color: var(--ink) }
 .navrow button:first-child,#railfoot button { flex: 1; justify-content: flex-start; gap: 10px; font-weight: 500 }
 #rail button { height: 35px }
-#rail .navrow.active,#railfoot button.active,#results .active {
+#rail .navrow.active { color: var(--brand-foreground); isolation: isolate }
+#rail .navrow.active::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+}
+#rail .navrow.active::before,#railfoot button.active,#results .active {
   color: var(--brand-foreground); background: var(--active); box-shadow: inset 0 0 0 1px var(--edge), var(--shadow)
 }
 #rail .active button:first-child,#railfoot button.active { font-weight: 600 }
@@ -169,7 +180,6 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
 #viewport { flex: 1; min-height: 155px; min-width: 0; position: relative; overflow: hidden }
 #viewTools { position: absolute; z-index: 2; top: 9px; left: 9px; gap: 3px }
 #viewTools button { height: 31px; background: color-mix(in srgb,var(--surface) 78%,transparent); backdrop-filter: blur(9px); font-size: 12px; border-color: var(--edge); border-radius: 8px }
-#viewTools button:hover { background: var(--surface) }
 #view { padding: 0 9px; gap: 6px }
 #view svg:last-of-type { width: 12px; color: var(--muted) }
 #posePanel { border-top: 1px solid var(--edge) }
@@ -204,10 +214,13 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
   #siblings svg { display: none }
   #compare { margin: 0; gap: 5px }
   #center { padding: 0 10px }
-  #stage { flex-direction: column-reverse; overflow-y: auto; display: block; margin: 0 -5px; padding: 1px 5px 12px }
+  #stage { overflow-y: auto; display: block; margin: 0 -5px; padding: 1px 5px 12px }
   #stage:not(.full) { display: grid; grid-template-columns: minmax(0,1fr); align-content: start; grid-template-areas: "model" "page" }
   #refDock { grid-area: model }
   #stage:not(.full) #refDock { height: clamp(560px,79vh,680px) }
+  #stage:has(#poseApply:enabled):has(#refDock:not([hidden])) #export {
+    background: var(--active); color: var(--brand-foreground); border: 1px solid var(--brand-border)
+  }
   #desk { grid-area: page; overflow: visible }
   .inner { padding: 9px 6px 45px }
   #viewport { min-height: 185px }
@@ -258,7 +271,6 @@ button.square { width: 32px; height: 32px; padding: 0; flex: none }
 #page .axisName { font-size: 13px }
 #page .axisName small { font-size: 12px; margin-left: 9px; display: inline-block; max-width: 14cqw; text-overflow: ellipsis; overflow: hidden; vertical-align: middle }
 [data-axis-id] { cursor: pointer; transition: background .15s }
-[data-axis-id]:hover { background: var(--hover) }
 [data-axis-id][aria-selected=true] {
   box-shadow: inset 2px 0 var(--brand-solid);
   background: color-mix(in srgb,var(--brand-solid) 11%,transparent);
@@ -316,5 +328,18 @@ summary code { float: right; color: var(--muted); font-size: 12px }
 #results small { margin-left: auto; font-size: 12px; font-weight: 400 }
 #toast { display: flex; align-items: center; gap: 14px; position: fixed; z-index: 9; bottom: 25px; left: 50%; transform: translateX(-50%); padding: 6px 8px 6px 15px; width: max-content; max-width: min(560px,94vw); font-size: 13px }
 #toast span { max-height: 38vh; overflow-y: auto }
-@keyframes reveal { from { opacity: 0; transform: translateY(-4px) } }
-#menu:popover-open, #panel[open] { animation: reveal .17s var(--out) }
+/* 高频的键盘导航立即切换，鼠标打开浮层时从触发控件展开 */
+@keyframes currentPage { from { transform: translateY(var(--row-from, 0px)) } }
+:root #rail .navrow.active::before { animation: currentPage .19s var(--out) }
+@keyframes reveal { from { opacity: 0; transform: scale(.97) } }
+@keyframes dockIn { from { opacity: 0; transform: translateX(7px) } }
+@keyframes fadeIn { from { opacity: 0 } }
+:root :is(#menu:popover-open,#panel[open],.pose-library[open]) { animation: reveal .16s var(--out) }
+:root #stage:not(.bottom) #refDock:not([hidden]) { animation: dockIn .21s var(--out) }
+:root #stage.bottom #refDock:not([hidden]) { animation: fadeIn .16s var(--out) }
+body:not(.loaded) #page .heading { animation: fadeIn .16s var(--out) }
+.keyboard :is(button,tr,.mc-axis) { transition: none }
+.keyboard :is(#menu,#panel,.pose-library,#refDock), .keyboard .navrow.active::before { animation-duration: 0s !important }
+@media (prefers-reduced-motion: reduce) {
+  button:enabled:active { scale: 1 }
+}

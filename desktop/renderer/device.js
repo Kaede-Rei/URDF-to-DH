@@ -1,4 +1,4 @@
-import { icon, escape as esc } from './icons.js'
+import { icon, escape as esc, messageOf } from './icons.js'
 
 const fields = {
   actuator_id: '电机 ID', actuator_slot: '槽位', direction: '方向', actuator_unit: '电机单位', wrap: '多圈',
@@ -158,11 +158,18 @@ export class DevicePage {
   status() {
     const float32 = this.validation?.float32 ?? null
     const blocked = this.budgetError() || Boolean(this.error || this.checking) || float32?.passed === false
-    return { confirmed: this.confirmed, blocked, checked: Boolean(float32), float32 }
+    return { confirmed: this.confirmed, blocked, checked: Boolean(float32), float32, exported: this.exported }
+  }
+
+  recordExport(result) {
+    this.exported = result
+    this.validation = result.validation
+    this.feedback()
   }
 
   invalidate() {
     this.token++
+    this.exported = null
     this.validation = null
     this.error = ''
     this.checking = false
@@ -183,7 +190,7 @@ export class DevicePage {
       if (request === this.token) this.validation = result.validation
     } catch (e) {
       if (request !== this.token) return
-      this.error = e.message || String(e)
+      this.error = messageOf(e)
       this.notify(this.error)
     } finally {
       if (request === this.token) {

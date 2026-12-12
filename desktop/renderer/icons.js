@@ -17,6 +17,5 @@ export const escape = value => String(value).replace(/[&<>"']/g, s => ({
 export const $ = selector => document.querySelector(selector)
 export const all = selector => [...document.querySelectorAll(selector)]
 export const html = (selector, markup) => { $(selector).innerHTML = markup }
-export function tool(id, name, title) {
-  return `<button id="${id}" class="ghost square" title="${title}" aria-label="${title}">${icon(name)}</button>`
-}
+export const messageOf = error => String(error?.message || error)
+  .replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')

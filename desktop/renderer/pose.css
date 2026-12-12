@@ -141,9 +141,11 @@
   border-radius: 50%;
   transition: background .15s, transform .24s var(--out), box-shadow .15s;
 }
-#poseRange:hover::-webkit-slider-thumb {
-  transform: scale(1.12);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-solid) 12%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  #poseRange:hover::-webkit-slider-thumb {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-solid) 12%, transparent);
+  }
 }
 #poseRange:active::-webkit-slider-thumb {
   cursor: grabbing;
