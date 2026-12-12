@@ -1,0 +1,6 @@
+numpy==2.2.6
+scipy==1.15.3
+# 旧版 OpenGL 查看器
+pyglet==2.1.15
+# 离线桌面包
+pyinstaller==6.19.0
