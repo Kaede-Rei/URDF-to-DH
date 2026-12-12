@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-URDF 机械臂模型终端工具 v3
+URDF 机械臂模型终端工具
 
 核心能力
 1. 选择并解析 URDF，选择 base_link 与 tcp_link
@@ -9,7 +9,8 @@ URDF 机械臂模型终端工具 v3
 4. 使用随机关节样本分别执行 URDF FK 与 DH/MDH FK，统计位置和姿态误差
 5. 可选使用数值 IK 对 URDF 与 DH/MDH 后端进行交叉验证
 6. 配置关节—执行器 Transmission 与外部 base/tool 附加变换
-7. 导出一个中文 TXT 报告，报告内包含机读 JSON，可重新加载并与 URDF 比较
+7. 导出带有机读 JSON 的 v3 TXT 报告，回读后复算原始链
+8. 导出标准 DH、Craig MDH 或原生链的 v4 MCU 模型包，内含 C99 源码和验证向量
 
 依赖
 - numpy：模型解析、自动 DH 生成与 FK 验证必需
@@ -21,7 +22,8 @@ URDF 机械臂模型终端工具 v3
 
 说明
 - 本工具不会修改原始 URDF
-- 本工具不会输出 .c/.h
+- 非交互导出示例
+    python3 scripts/urdf_model_tool.py --urdf urdf/dm_arm.urdf --base base_link --tip link_tcp --convention standard --export-mcu arm.zip
 - DH 建系不唯一，脚本生成的是一组与所选 URDF 串联链运动学等价的参数
 - 自动生成后必须通过 FK 随机采样验证，真机执行器方向仍需低速单关节点动确认
 """
@@ -36,6 +38,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -167,6 +170,8 @@ class TransmissionEntry:
     joint_max: Optional[float] = None
     actuator_min: float = 0.0
     actuator_max: float = TWO_PI
+    actuator_unit: str = "rad"
+    wrap: str = ""
 
 
 @dataclass
@@ -1820,6 +1825,15 @@ def menu_validate_current(session: Session) -> None:
 # ========================= Transmission 与附加变换 =========================
 
 
+def mcu_module() -> Any:
+    # 延迟导入，让终端、包入口和本地服务使用同一套模型类型与异常
+    if __package__:
+        from . import mcu_export
+    else:
+        import mcu_export
+    return mcu_export
+
+
 def default_transmission(active_joints: Sequence[UrdfJoint]) -> List[TransmissionEntry]:
     return [
         TransmissionEntry(
@@ -1849,16 +1863,27 @@ def prompt_transmission_direction(entry: TransmissionEntry) -> None:
         print("direction 只能为 +1 或 -1")
 
 
-def edit_transmission(entry: TransmissionEntry, max_slot: int) -> None:
+def edit_transmission(
+    entry: TransmissionEntry, max_slot: int, joint_type: str = "revolute"
+) -> None:
     entry.actuator_slot = prompt_int(
         "执行器槽位 actuator_slot", entry.actuator_slot, 0, max_slot
     )
     entry.actuator_id = prompt_int(
-        "执行器通信 ID actuator_id", entry.actuator_id, 0, 254
+        "执行器通信 ID actuator_id", entry.actuator_id, 0, 0xffffffff
     )
+    if joint_type == "prismatic":
+        choice = prompt_choice("执行器位置单位", ["rad", "m"], int(entry.actuator_unit == "m"))
+        entry.actuator_unit = ("rad", "m")[choice]
+    else:
+        entry.actuator_unit = "rad"
+    entry.wrap = ""
+    if joint_type == "continuous" and prompt_yes_no("确认执行器使用累计多圈位置", False):
+        entry.wrap = "unwrapped"
+    print(f"关节单位 {'m' if joint_type == 'prismatic' else 'rad'}，执行器单位 {entry.actuator_unit}")
     prompt_transmission_direction(entry)
     while True:
-        reduction = float(prompt_float("减速比 reduction（>0）", entry.reduction))
+        reduction = float(prompt_float("执行器每单位关节量的正比例 reduction", entry.reduction))
         if reduction > 0.0:
             entry.reduction = reduction
             break
@@ -1884,7 +1909,7 @@ def show_transmission(session: Session) -> None:
     print_header("当前关节—执行器映射 Transmission")
     print(
         "序号  joint       slot  actuator_id  direction  reduction  "
-        "joint_zero  actuator_zero"
+        "joint_zero  actuator_zero  unit  wrap"
     )
     print("-" * 88)
     for entry in session.transmission:
@@ -1896,7 +1921,11 @@ def show_transmission(session: Session) -> None:
             f"{entry.direction:>9.0f}  "
             f"{entry.reduction:>9.6g}  "
             f"{entry.joint_zero:>10.6g}  "
-            f"{entry.actuator_zero:>13.6g}"
+            f"{entry.actuator_zero:>13.6g}  {entry.actuator_unit}  {entry.wrap}"
+        )
+        print(
+            f"      关节工作区间 {entry.joint_min} 至 {entry.joint_max}，"
+            f"执行器范围 {entry.actuator_min} 至 {entry.actuator_max}"
         )
     print("\ndirection = +1：执行器读数增大时，URDF q_joint 增大")
     print("direction = -1：执行器读数增大时，URDF q_joint 减小")
@@ -1936,12 +1965,11 @@ def menu_transmission_full(session: Session) -> None:
         ] + ["逐关节批量完整配置", "查看当前映射", "返回"]
         choice = prompt_choice("选择完整配置项目", options)
         count = len(session.transmission)
-        if choice < count:
-            edit_transmission(session.transmission[choice], count - 1)
-        elif choice == count:
-            for entry in session.transmission:
+        if choice <= count:
+            for index in (range(count) if choice == count else [choice]):
+                entry = session.transmission[index]
                 print(f"\n关节 {entry.joint_name}")
-                edit_transmission(entry, count - 1)
+                edit_transmission(entry, count - 1, session.active_joints[index].joint_type)
         elif choice == count + 1:
             show_transmission(session)
         else:
@@ -2102,17 +2130,7 @@ def validate_session(session: Session) -> List[str]:
             "尚未配置关节—执行器映射，该项不影响 DH 精度验证，但不能直接控制真机"
         )
     if session.transmission:
-        ids = [entry.actuator_id for entry in session.transmission]
-        slots = [entry.actuator_slot for entry in session.transmission]
-        if len(ids) != len(set(ids)):
-            errors.append("Transmission 存在重复 actuator_id")
-        if sorted(slots) != list(range(len(slots))):
-            errors.append("actuator_slot 必须覆盖 0..DOF-1 且不能重复")
-        for entry in session.transmission:
-            if entry.direction not in {-1.0, 1.0}:
-                errors.append(f"{entry.joint_name} direction 非 ±1")
-            if entry.reduction <= 0.0:
-                errors.append(f"{entry.joint_name} reduction 必须大于 0")
+        errors.extend(mcu_module().transmission_errors(session))
 
     return [f"{ERROR_PREFIX} {value}" for value in errors] + [
         f"{WARNING_PREFIX} {value}" for value in warnings
@@ -2148,6 +2166,13 @@ def session_to_payload(session: Session) -> Dict[str, Any]:
     model = ensure_model(session)
     ensure_chain(session)
     ensure_source_unchanged(model)
+    # 保留 v3 旧版映射字段，特殊单位和累计多圈模式仅供能识别扩展的读者使用
+    mapping = [asdict(entry) for entry in session.transmission]
+    extended = any(entry.actuator_unit != "rad" or entry.wrap for entry in session.transmission)
+    if not extended:
+        for row in mapping:
+            row.pop("actuator_unit")
+            row.pop("wrap")
     return {
         "report_version": 3,
         "source_urdf": str(model.path),
@@ -2169,7 +2194,9 @@ def session_to_payload(session: Session) -> Dict[str, Any]:
             }
             for convention, dh_model in session.dh_models.items()
         },
-        "transmission": [asdict(entry) for entry in session.transmission],
+        "joint_limits": {joint.name: asdict(joint.limit) for joint in session.active_joints},
+        "transmission": [] if extended else mapping,
+        **({"transmission_extended": mapping} if extended else {}),
         "fk_results": {key: asdict(value) for key, value in session.fk_results.items()},
         "ik_result": (
             asdict(session.ik_result) if session.ik_result is not None else None
@@ -2230,6 +2257,9 @@ def build_report(session: Session) -> str:
             )
         else:
             add("  limit = 不适用")
+        if axis is not None:
+            add(f"  velocity = {format_float(joint.limit.velocity)}")
+            add(f"  effort = {format_float(joint.limit.effort)}")
         add("  T_base_to_child_zero =")
         add(format_matrix(as_matrix4(transform)))
     add("")
@@ -2300,7 +2330,7 @@ def build_report(session: Session) -> str:
         add("配置状态 = 未配置")
     else:
         add(
-            "列 = joint_index, joint_name, actuator_slot, actuator_id, direction, reduction, joint_zero, actuator_zero, joint_min, joint_max, actuator_min, actuator_max"
+            "列 = joint_index, joint_name, actuator_slot, actuator_id, direction, reduction, joint_zero, actuator_zero, joint_min, joint_max, actuator_min, actuator_max, actuator_unit, wrap"
         )
         for entry in session.transmission:
             add(
@@ -2308,7 +2338,8 @@ def build_report(session: Session) -> str:
                 f"{format_float(entry.direction)}, {format_float(entry.reduction)}, "
                 f"{format_float(entry.joint_zero)}, {format_float(entry.actuator_zero)}, "
                 f"{format_float(entry.joint_min)}, {format_float(entry.joint_max)}, "
-                f"{format_float(entry.actuator_min)}, {format_float(entry.actuator_max)}"
+                f"{format_float(entry.actuator_min)}, {format_float(entry.actuator_max)}, "
+                f"{entry.actuator_unit}, {entry.wrap or '不适用'}"
             )
     add("")
 
@@ -2326,19 +2357,29 @@ def build_report(session: Session) -> str:
     add("4. Transmission direction 和零位仍需真机低速标定")
     add("")
     add(REPORT_JSON_BEGIN)
-    add(json.dumps(session_to_payload(session), ensure_ascii=False, indent=2))
+    try:
+        add(json.dumps(session_to_payload(session), ensure_ascii=False, allow_nan=False, indent=2))
+    except (ValueError, TypeError) as exc:
+        raise ToolError(f"报告含无法编码的参数: {exc}") from exc
     add(REPORT_JSON_END)
     return "\n".join(lines) + "\n"
 
 
-def payload_to_session(payload: Dict[str, Any], report_path: Path) -> Session:
-    if int(payload.get("report_version", 0)) < 3:
-        raise ToolError("该 TXT 不是 v3 机读报告，无法可靠恢复自动 DH 模型")
-    source_path = Path(os.path.expanduser(str(payload.get("source_urdf", ""))))
-    if not source_path.is_file():
-        print(f"报告记录的 URDF 不存在: {source_path}")
-        source_path = Path(os.path.expanduser(prompt_text("请输入当前 URDF 路径")))
+def payload_to_session(
+    payload: Dict[str, Any], report_path: Path, *, source_path: Optional[Path] = None
+) -> Session:
+    if type(payload.get("report_version")) is not int or payload["report_version"] != 3:
+        raise ToolError("仅支持 v3 TXT 报告")
+    if source_path is None:
+        source_path = Path(str(payload.get("source_urdf", ""))).expanduser()
+        if not source_path.is_file():
+            if not sys.stdin.isatty():
+                raise ToolError("报告中的 URDF 不存在，请用 --urdf 指定原文件")
+            source_path = Path(prompt_text("请输入原 URDF 路径")).expanduser()
     model = parse_urdf(source_path)
+    expected_hash = payload.get("source_sha256")
+    if expected_hash and expected_hash != model.source_sha256:
+        raise ToolError("报告与所选 URDF 的 SHA-256 不一致，请提供匹配的原文件")
     base_link = str(payload.get("base_link", ""))
     tcp_link = str(payload.get("tcp_link", ""))
     chain = find_joint_chain(model, base_link, tcp_link)
@@ -2362,36 +2403,104 @@ def payload_to_session(payload: Dict[str, Any], report_path: Path) -> Session:
             generated_at=data.get("generated_at", ""),
             note=data.get("note", ""),
         )
-    session.transmission = [
-        TransmissionEntry(**entry) for entry in payload.get("transmission", [])
-    ]
-    expected_hash = payload.get("source_sha256")
-    actual_hash = model.source_sha256
-    if expected_hash and expected_hash != actual_hash:
-        print(f"{WARNING_PREFIX} 当前 URDF SHA-256 与报告记录不一致")
-        print(f"  报告: {expected_hash}")
-        print(f"  当前: {actual_hash}")
+    mapping = payload.get("transmission", [])
+    if "transmission_extended" in payload:
+        if mapping:
+            raise ToolError("报告同时包含旧映射和扩展映射，无法确定使用哪一份")
+        mapping = payload["transmission_extended"]
+    session.transmission = [TransmissionEntry(**entry) for entry in mapping]
+    for row in session.transmission:
+        if (any(type(value) is not int for value in
+                (row.joint_index, row.actuator_id, row.actuator_slot))
+                or any(type(value) not in (int, float) for value in
+                       (row.direction, row.reduction, row.joint_zero, row.actuator_zero,
+                        row.actuator_min, row.actuator_max))):
+            raise ToolError("报告中的执行器参数类型不正确")
+    as_rigid_transform(session.external_base_transform)
+    as_rigid_transform(session.external_tool_transform)
+    for convention, dh in session.dh_models.items():
+        if convention != dh.convention:
+            raise ToolError("报告内的模型约定不一致")
+        check_model_geometry(session, dh)
     return session
 
 
-def load_report(path: Path) -> Session:
-    if not path.is_file():
-        raise ToolError(f"TXT 报告不存在: {path}")
+def _strict_object(items: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ToolError(f"报告 JSON 字段重复: {key}")
+        result[key] = value
+    return result
+
+
+def _report_payload(path: Path) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8")
-    pattern = (
-        re.escape(REPORT_JSON_BEGIN) + r"\s*(\{.*?\})\s*" + re.escape(REPORT_JSON_END)
+    pattern = re.escape(REPORT_JSON_BEGIN) + r"\s*(\{.*?\})\s*" + re.escape(REPORT_JSON_END)
+    matches = re.findall(pattern, text, flags=re.DOTALL)
+    if len(matches) != 1:
+        raise ToolError("TXT 应包含唯一的 v3 机读 JSON")
+    data = json.loads(
+        matches[0], object_pairs_hook=_strict_object,
+        parse_constant=lambda value: parse_float(value, "JSON"),
+        parse_float=lambda value: parse_float(value, "JSON"),
     )
-    match = re.search(pattern, text, flags=re.DOTALL)
-    if match is None:
-        raise ToolError(
-            "该 TXT 没有 v3 机读 JSON，旧版报告如果 DH 为未配置状态无法比较，"
-            "请用新版脚本重新加载 URDF 并自动生成后导出"
-        )
+    if not isinstance(data, dict):
+        raise ToolError("报告 JSON 须为对象")
+    return data
+
+
+def load_report(path: Path, *, source_path: Optional[Path] = None) -> Session:
+    """旧报告只提供参数，验证结论由当前程序从原始 URDF 重算"""
     try:
-        payload = json.loads(match.group(1))
-    except json.JSONDecodeError as exc:
-        raise ToolError(f"报告中的机读 JSON 损坏: {exc}") from exc
-    return payload_to_session(payload, path.resolve())
+        session = payload_to_session(_report_payload(path), path.resolve(), source_path=source_path)
+        if not session.dh_models:
+            raise ToolError("报告中没有 DH/MDH 模型")
+        for model in session.dh_models.values():
+            validate_fk_model(session, model)
+        return session
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+        raise ToolError(f"无法读取 v3 报告: {exc}") from exc
+
+
+def write_report(session: Session, path: Path, *, overwrite: bool = False) -> Path:
+    """同目录暂存整份报告，复核来源、实际字节与回读 FK 后再发布"""
+    source = ensure_model(session)
+    ensure_source_unchanged(source)
+    revision = session.revision
+    if not session.dh_models:
+        raise ToolError("请先生成 DH/MDH 模型")
+    if path.resolve() == source.path:
+        raise ToolError("不能覆盖 URDF 源文件")
+    if path.exists() and not overwrite:
+        raise ToolError("目标文件已存在，请先确认覆盖")
+    for model in session.dh_models.values():
+        if not validate_fk_model(session, model).passed:
+            raise ToolError(f"{model.convention} 未通过 FK 验证，已取消导出")
+    contents = build_report(session).encode("utf-8")
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(contents)
+        replay = load_report(temporary, source_path=source.path)
+        if (temporary.read_bytes() != contents or not all(r.passed for r in replay.fk_results.values())
+                or set(replay.dh_models) != set(session.dh_models)):
+            raise ToolError("报告回读与当前模型不一致，已取消导出")
+        ensure_source_unchanged(source)
+        if revision != session.revision:
+            raise ToolError("会话已切换，请重新导出")
+        if overwrite:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+        return path
+    except OSError as exc:
+        raise ToolError(f"报告写入失败: {exc}") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def choose_txt_report() -> Path:
@@ -2438,16 +2547,63 @@ def menu_export(session: Session, default_output: Optional[Path] = None) -> Path
     ).resolve()
     if output.suffix.lower() != ".txt":
         output = output.with_suffix(".txt")
-    if output.exists() and not prompt_yes_no(f"文件已存在，覆盖 {output}", False):
+    overwrite = output.exists()
+    if overwrite and not prompt_yes_no(f"文件已存在，覆盖 {output}", False):
         raise ToolError("已取消导出")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(build_report(session), encoding="utf-8")
-    print(f"已导出: {output}")
-    if prompt_yes_no("是否立即用 URDF 对该报告中的 DH/MDH 进行精度验证", True):
-        menu_validate_current(session)
-        output.write_text(build_report(session), encoding="utf-8")
-        print(f"验证结果已回写到: {output}")
+    write_report(session, output, overwrite=overwrite)
+    print(f"已导出并回读验证 TXT 报告: {output}")
     return output
+
+
+def export_mcu(
+    session: Session, convention: str, path: Path, *, confirmed: bool = False,
+    budget: Optional[Dict[str, float]] = None, overwrite: bool = False,
+) -> None:
+    path = path.expanduser()
+    if path.resolve() == ensure_model(session).path:
+        raise ToolError("不能覆盖 URDF 源文件")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = mcu_module().export_bundle(
+        session, convention, path, confirmed=confirmed, budget=budget, overwrite=overwrite
+    )
+    single = result["validation"]["float32"]
+    kind = "含标定映射" if confirmed else "仅含几何参数"
+    print(f"已导出并回读验证 {convention} 模型包，{kind}: {path}")
+    print(
+        f"单精度仿真 {single['sample_count']} 组，最大位置差 {single['max_position_error_m']:.6g} m，"
+        f"最大姿态差 {single['max_rotation_error_rad']:.6g} rad"
+    )
+    print("未在目标板上验证")
+
+
+def menu_export_mcu(session: Session) -> None:
+    ensure_chain(session)
+    choice = prompt_choice("导出约定", ["标准 DH", "Craig MDH", "原生轴链"], 0)
+    convention = mcu_module().CONVENTIONS[choice]
+    confirmed = False
+    if session.transmission:
+        errors = mcu_module().transmission_errors(session)
+        if errors:
+            print("映射尚未就绪，本次仅导出几何参数")
+            for error in errors:
+                print(f"  {error}")
+        else:
+            show_transmission(session)
+            confirmed = prompt_yes_no("已逐轴实测并核对全部映射，确认随包导出", False)
+    budget = None
+    if prompt_yes_no("设置单精度误差预算", False):
+        budget = {
+            "position_m": prompt_float("最大位置差，单位 m"),
+            "rotation_rad": prompt_float("最大姿态差，单位 rad"),
+        }
+    default = f"{ensure_model(session).path.stem}_{convention}.zip"
+    path = Path(prompt_text("输出模型包路径", default)).expanduser()
+    if path.suffix.lower() != ".zip":
+        path = path.with_suffix(".zip")
+    overwrite = path.exists()
+    if overwrite and not prompt_yes_no(f"文件已存在，覆盖 {path}", False):
+        raise ToolError("已取消导出")
+    export_mcu(session, convention, path, confirmed=confirmed, budget=budget, overwrite=overwrite)
 
 
 # ========================= 菜单与命令行 =========================
@@ -2498,6 +2654,7 @@ def main_menu(session: Session, default_output: Optional[Path] = None) -> int:
             "校验当前配置完整性",
             "导出 TXT 报告",
             "退出",
+            "导出 MCU 模型包与 C99 源码",
         ]
         choice = prompt_choice("主菜单", options)
         try:
@@ -2523,9 +2680,11 @@ def main_menu(session: Session, default_output: Optional[Path] = None) -> int:
                 show_validation(session)
             elif choice == 10:
                 menu_export(session, default_output)
+            elif choice == 12:
+                menu_export_mcu(session)
             else:
                 return 0
-        except ToolError as exc:
+        except (ToolError, OSError) as exc:
             print(f"\n{ERROR_PREFIX} {exc}")
         except KeyboardInterrupt:
             print("\n操作已取消")
@@ -2538,7 +2697,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--urdf", type=Path, help="启动时预加载 URDF")
     parser.add_argument("--output", type=Path, help="导出时建议的 TXT 路径")
     parser.add_argument("--report", type=Path, help="启动时加载 v3 TXT 报告")
-    return parser.parse_args(argv)
+    parser.add_argument("--base", help="选择基座 link")
+    parser.add_argument("--tip", help="选择工具中心点 link")
+    parser.add_argument("--convention", choices=("standard", "modified", "native"),
+                        help="MCU 导出约定，默认为 standard")
+    parser.add_argument("--export-mcu", type=Path, metavar="MODEL.zip",
+                        help="非交互导出几何模型包，执行器映射需在菜单中单独确认")
+    parser.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的 MCU 模型包")
+    args = parser.parse_args(argv)
+    if (args.base is None) != (args.tip is None):
+        parser.error("--base 和 --tip 必须同时提供")
+    if args.base is not None and (args.urdf is None or args.report is not None):
+        parser.error("请使用 --urdf 选链，--report 沿用报告中的链")
+    if args.export_mcu and args.output:
+        parser.error("--output 仅用于交互式 TXT 导出，请在 --export-mcu 后指定 ZIP 文件")
+    if args.export_mcu and not args.report and not (args.urdf and args.base and args.tip):
+        parser.error("--export-mcu 需要 --urdf --base --tip 或 --report")
+    if not args.export_mcu and (args.convention or args.overwrite):
+        parser.error("--convention 和 --overwrite 仅可用于 --export-mcu")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2546,13 +2723,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     session = Session()
     try:
         if args.report is not None:
-            session = load_report(args.report)
+            session = load_report(args.report, source_path=args.urdf)
             print(f"已加载 TXT 报告: {args.report.resolve()}")
         elif args.urdf is not None:
             session.model = parse_urdf(args.urdf)
             print(f"已预加载 URDF: {session.model.path}")
+            if args.base is not None:
+                select_chain(session, args.base, args.tip)
+        if args.export_mcu:
+            export_mcu(session, args.convention or "standard", args.export_mcu,
+                       overwrite=args.overwrite)
+            return 0
         return main_menu(session, args.output)
-    except ToolError as exc:
+    except (ToolError, OSError) as exc:
         print(f"{ERROR_PREFIX} {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -2561,4 +2744,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # 避免 MCU 导出模块再次加载当前文件，导致 ToolError 和数据类标识不同
+    sys.modules[__spec__.name if __spec__ else "urdf_model_tool"] = sys.modules[__name__]
     raise SystemExit(main())

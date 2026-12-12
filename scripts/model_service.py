@@ -141,3 +141,40 @@ class ModelService:
             "position": float(np.linalg.norm(ref[:3, 3] - actual[:3, 3])),
             "rotation": u.rotation_error_rad(ref, actual),
         }
+
+    def bundle(self, data, destination=None):
+        import mcu_export
+
+        confirmed = data.get("confirmed") is True
+        snapshot = self.snapshot()
+        if confirmed:
+            snapshot.session.transmission = [u.TransmissionEntry(**row) for row in data["mapping"]]
+        options = dict(confirmed=confirmed, budget=data.get("budget"))
+        if destination is not None:
+            return mcu_export.export_bundle(snapshot.session, data["convention"], destination,
+                                            overwrite=True, **options)
+        return mcu_export.preview_bundle(snapshot.session, data["convention"], **options)
+
+    def inspect(self, path):
+        import mcu_export
+
+        bundle = mcu_export.read_bundle(path)
+        meta = bundle["manifest"]
+        model = self.session.model
+        bundle["sourceChecked"] = False
+        if model and model.source_sha256 == meta["source_sha256"]:
+            u.ensure_source_unchanged(model)
+            session = u.Session(model=model)
+            u.select_chain(session, meta["base_link"], meta["tcp_link"])
+            if [j.name for j in session.active_joints] != meta["joint_names"]:
+                raise u.ToolError("模型包轴序与源文件不一致")
+            session.external_base_transform = meta["external_base_transform"]
+            session.external_tool_transform = meta["external_tool_transform"]
+            for sample in bundle["validation"]["samples"]:
+                ref = u.reference_fk(session, sample["q"])
+                expected = np.vstack([sample["expected"], [0, 0, 0, 1]])
+                if (np.linalg.norm(ref[:3, 3] - expected[:3, 3]) > 1e-7
+                        or u.rotation_error_rad(ref, expected) > 1e-7):
+                    raise u.ToolError("模型包样本与当前 URDF 的计算结果不一致")
+            bundle["sourceChecked"] = True
+        return bundle
