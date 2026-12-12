@@ -32,7 +32,7 @@ export function settings(prefs) {
       ['打开模型或复验 ZIP','Ctrl O'],['搜索功能与关节','Ctrl K'],['导出模型','Ctrl S'],
       ['后退与前进','Alt ← / →'],['返回上级','Alt ↑'],['退出放大或取消拖动','Esc']
     ].map(([k,v]) => `<div class="stat between">${k}<kbd>${v}</kbd></div>`).join('') +
-    '<p>左键旋转，右键平移，滚轮缩放，双击复位视角<br>拖动 TCP 圆点可在视平面内试调位置，求解受关节行程约束，末端朝向随姿态变化</p><p>URDF to DH Studio　·　2.0　·　离线运行</p>'
+    '<p>左键旋转，右键或中键平移，滚轮以光标为中心缩放，双击复位视角<br>拖动 TCP 圆点可在视平面内试调位置，求解受关节行程约束，末端朝向随姿态变化</p><p>URDF to DH Studio　·　2.1　·　离线运行</p>'
 }
 
 export function fileActions() {
