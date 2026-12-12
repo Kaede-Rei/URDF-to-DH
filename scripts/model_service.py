@@ -9,7 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
-import urdf_model_tool as u
+if __package__:
+    from . import mcu_export, urdf_model_tool as u
+else:
+    import mcu_export
+    import urdf_model_tool as u
 
 
 def initial_value(joint):
@@ -58,6 +62,9 @@ class ModelService:
 
     def open(self, path):
         model = u.parse_urdf(Path(path))
+        frames = link_frames(model, {})
+        if not all(np.isfinite(frame).all() for frame in frames.values()):
+            raise u.ToolError("关节位姿超出数值范围")
         self.session = u.Session(model=model, revision=self.session.revision + 1)
         self.models = {}
         return {
@@ -70,7 +77,7 @@ class ModelService:
             "leaves": u.leaf_links(model),
             "joints": [asdict(j) for j in model.joints],
             "geometry": model.geometry,
-            "frames": {name: frame.tolist() for name, frame in link_frames(model, {}).items()},
+            "frames": {name: frame.tolist() for name, frame in frames.items()},
         }
 
     def check(self, revision):
@@ -78,24 +85,29 @@ class ModelService:
             raise u.ToolError("模型已切换，请使用当前版本重新操作")
 
     def select(self, base, tip):
-        session = self.session
+        # 先在新会话上完成建链，失败不破坏目前的选择
+        session = u.Session(model=self.session.model, revision=self.session.revision)
         if not any(j.joint_type in u.SUPPORTED_ACTIVE_JOINT_TYPES
                    for j in u.find_joint_chain(u.ensure_model(session), base, tip)):
             raise u.ToolError("链中只有固定关节，请选取包含主动轴的末端")
         u.select_chain(session, base, tip)
-        self.models = {"native": u.generate_native_model(session)}
+        bounds = u.sampling_bounds(session.active_joints)
+        models = {"native": u.generate_native_model(session)}
         diagnostic = ""
         try:
             standard = u.generate_standard_dh(session)
-            self.models["standard"] = standard
-            self.models["modified"] = u.convert_standard_to_modified(standard)
+            models["standard"] = standard
+            models["modified"] = u.convert_standard_to_modified(standard)
         except (u.ToolError, np.linalg.LinAlgError, ArithmeticError, ValueError) as exc:
             diagnostic = f"DH 建系失败，请检查相邻轴或改用原生链，{exc}"
-        session.dh_models = {k: v for k, v in self.models.items() if k != "native"}
+        session.dh_models = {k: v for k, v in models.items() if k != "native"}
+        self.models = models
+        self.session = session
         return {
             "revision": session.revision,
             "models": {key: asdict(value) for key, value in self.models.items()},
             "diagnostic": diagnostic,
+            "bounds": list(zip(*bounds)),
             "base": session.base_link,
             "tip": session.tcp_link,
             "chain": [asdict(j) for j in session.chain],
@@ -143,8 +155,6 @@ class ModelService:
         }
 
     def bundle(self, data, destination=None):
-        import mcu_export
-
         confirmed = data.get("confirmed") is True
         snapshot = self.snapshot()
         if confirmed:
@@ -152,12 +162,10 @@ class ModelService:
         options = dict(confirmed=confirmed, budget=data.get("budget"))
         if destination is not None:
             return mcu_export.export_bundle(snapshot.session, data["convention"], destination,
-                                            overwrite=True, **options)
+                                            overwrite=data.get("overwrite") is True, **options)
         return mcu_export.preview_bundle(snapshot.session, data["convention"], **options)
 
     def inspect(self, path):
-        import mcu_export
-
         bundle = mcu_export.read_bundle(path)
         meta = bundle["manifest"]
         model = self.session.model
@@ -178,3 +186,67 @@ class ModelService:
                     raise u.ToolError("模型包样本与当前 URDF 的计算结果不一致")
             bundle["sourceChecked"] = True
         return bundle
+
+
+def serve():
+    """在主线程串行切换会话，耗时的双精度验证只读取各自的快照"""
+    import json
+    import sys
+    import threading
+
+    service = ModelService()
+    output_lock = threading.Lock()
+    stop = threading.Event()
+
+    def reply(request_id, result=None, error=None):
+        message = {"id": request_id, "result": result, "error": error}
+        line = json.dumps(message, ensure_ascii=False, allow_nan=False)
+        with output_lock:
+            print(line, flush=True)
+
+    def verify(request_id, snapshot, convention, cancel):
+        try:
+            result = snapshot.validate(convention, cancel.is_set)
+            reply(request_id, result)
+        except Exception as exc:
+            reply(request_id, error=str(exc))
+
+    for line in sys.stdin:
+        request_id = None
+        try:
+            message = json.loads(line)
+            request_id = message["id"]
+            action, data = message["action"], message["data"]
+            if action in {"open", "select", "cancel", "validate"}:
+                stop.set()
+                stop = threading.Event()
+            if action not in {"open", "inspect", "cancel"}:
+                service.check(data["revision"])
+            if action == "open":
+                result = service.open(data["path"])
+            elif action == "select":
+                result = service.select(data["base"], data["tip"])
+            elif action == "pose":
+                result = service.pose(data["q"], data["convention"])
+            elif action == "validate":
+                threading.Thread(target=verify, daemon=True, args=(
+                    request_id, service.snapshot(), data["convention"], stop)).start()
+                continue
+            elif action == "cancel":
+                result = True
+            elif action == "preview":
+                result = service.bundle(data)
+            elif action == "export":
+                result = service.bundle(data, data["path"])
+            elif action == "inspect":
+                result = service.inspect(data["path"])
+            else:
+                raise u.ToolError("未识别的工作台操作")
+            reply(request_id, result)
+        except Exception as exc:
+            reply(request_id, error=str(exc))
+    stop.set()
+
+
+if __name__ == "__main__":
+    serve()
