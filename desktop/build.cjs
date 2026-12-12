@@ -11,6 +11,7 @@ const root = path.resolve(__dirname, '..')
 const dist = path.join(root, 'dist')
 const name = 'URDF-to-DH'
 const archive = name + '-linux-x64.tar.gz'
+const checksums = 'SHA256SUMS'
 const venv = path.join(root, '.venv/bin/python')
 const python = process.env.URDF_PYTHON || (fs.existsSync(venv) ? venv : 'python3')
 const modules = path.join(__dirname, 'node_modules')
@@ -95,12 +96,18 @@ function assemble(work) {
     'DM-Arm 实体与碰撞网格 · resources/urdf/meshes/SOURCE.md 与 COPYING'
   ]
   fs.writeFileSync(path.join(product, 'NOTICE.txt'), versions.join('\n') + '\n')
-  run('tar', ['-czf', path.join(work, archive), '-C', work, name])
+  // 发布包不携带构建机的用户名、用户组和本地编号
+  run('tar', ['--owner=0', '--group=0', '--numeric-owner', '-czf', path.join(work, archive), '-C', work, name])
+  fs.writeFileSync(path.join(work, checksums), execFileSync('sha256sum', [archive], { cwd: work }))
 }
 
 fs.mkdirSync(dist, { recursive: true })
 const product = path.join(dist, name)
 const output = path.join(dist, archive)
+const sums = path.join(dist, checksums)
+if (fs.existsSync(sums) && fs.readFileSync(sums, 'utf8').match(/^[a-f0-9]{64}  (.+)\n$/)?.[1] !== archive) {
+  throw new Error('校验文件包含其他内容，请检查 ' + sums)
+}
 if (fs.existsSync(product) || fs.existsSync(output)) {
   const manifest = path.join(product, 'resources/app/package.json')
   if (!fs.existsSync(manifest) || JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== pkg.name) {
@@ -111,17 +118,25 @@ const work = fs.mkdtempSync(path.join(dist, '.package-'))
 const previous = path.join(work, 'previous')
 try {
   assemble(work)
-  if (fs.existsSync(product)) fs.renameSync(product, previous)
+  const files = [name, archive, checksums]
+  const installed = []
+  fs.mkdirSync(previous)
   try {
-    fs.renameSync(path.join(work, name), product)
-    fs.renameSync(path.join(work, archive), output)
+    for (const file of files) {
+      const target = path.join(dist, file)
+      if (fs.existsSync(target)) fs.renameSync(target, path.join(previous, file))
+      fs.renameSync(path.join(work, file), target)
+      installed.push(file)
+    }
   } catch (error) {
-    if (fs.existsSync(product)) fs.renameSync(product, path.join(work, name))
-    if (fs.existsSync(previous)) fs.renameSync(previous, product)
+    // 避免新归档与旧校验值混用，回滚时一起恢复三个产物
+    for (const file of installed) fs.renameSync(path.join(dist, file), path.join(work, file))
+    for (const file of fs.readdirSync(previous)) fs.renameSync(path.join(previous, file), path.join(dist, file))
+    fs.rmdirSync(previous)
     throw error
   }
-  console.log('已生成', product, output)
-  if (fs.existsSync(previous)) fs.rmSync(previous, { recursive: true })
+  console.log('已生成', product, output, sums)
+  fs.rmSync(previous, { recursive: true })
 } finally {
   if (!fs.existsSync(previous)) fs.rmSync(work, { recursive: true, force: true })
 }
