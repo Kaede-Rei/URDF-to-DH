@@ -30,6 +30,8 @@
 [data-theme="dark"] .uv-stage .uv-model { color: var(--muted, #c6bdb9) }
 .uv-stage .uv-tag {
   position: absolute;
+  top: 0;
+  left: 0;
   transform: translate(-50%, -50%);
   margin: 0;
   padding: 0 7px;

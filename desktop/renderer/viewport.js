@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { CameraMotion } from './camera.js'
 import { batchStaticMeshes } from './mesh-batch.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
@@ -234,10 +234,8 @@ export class Viewport {
     this.camera = new THREE.PerspectiveCamera(23.5, 1, .001, 100)
     this.camera.up.set(0, 0, 1)
     this.camera.position.copy(home)
-    this.controls = new OrbitControls(this.camera, this.stage)
-    this.controls.rotateSpeed = .55
-    this.controls.addEventListener('start', () => { this.follow = false })
-    this.controls.addEventListener('change', () => this.requestRender())
+    this.motion = new CameraMotion(this.camera, this.stage, () => this.requestRender(), () => { this.follow = false })
+    this.controls = this.motion.controls
     this.mode = 'solid'
     this.layers = { collision: false, labels: true, dh: false, grid: true, joints: false, tool: true }
     this.ghost = new THREE.Group()
@@ -284,11 +282,17 @@ export class Viewport {
       this.renderer?.dispose()
       this.renderer = null
     }
+    this.visibilityChanged = () => {
+      if (document.hidden) this.suspend()
+      else this.requestRender()
+    }
+    document.addEventListener('visibilitychange', this.visibilityChanged)
     this.observer = new ResizeObserver(() => this.resize())
     this.observer.observe(this.stage)
     this.resize()
     this.stage.addEventListener('pointerdown', event => this.beginDrag(event), true)
     this.stage.addEventListener('pointermove', event => {
+      if (this.down && Math.hypot(event.clientX - this.down.x, event.clientY - this.down.y) > 4) this.down = null
       if (this.drag) this.moveDrag(event)
       else this.setHot(!event.buttons && !!this.hitTCP(event))
     })
@@ -300,9 +304,10 @@ export class Viewport {
       })
     }
     this.stage.addEventListener('click', e => {
-      if (!this.down || !this.pose || e.target.closest('button')) return
-      if (Math.hypot(e.clientX - this.down[0], e.clientY - this.down[1]) > 4) return
-      this.pick(e)
+      if (!this.down || !this.pose || !e.detail) return
+      if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > 4) return
+      if (this.down.index >= 0) this.onSelect(this.down.index)
+      else this.pick(e)
     })
     this.stage.addEventListener('dblclick', e => { if (this.down && !e.target.closest('button')) this.setView('home') })
   }
@@ -324,7 +329,7 @@ export class Viewport {
 
   beginDrag(event) {
     if (this.drag) return event.stopImmediatePropagation()
-    this.down = [event.clientX, event.clientY]
+    this.down = { x: event.clientX, y: event.clientY, index: this.tags.indexOf(event.target) }
     const point = this.hitTCP(event)
     const base = this.pose?.frames[this.pose.base]
     if (!point || !base || !event.isPrimary || event.button !== 0) return
@@ -345,6 +350,7 @@ export class Viewport {
       start: point.xy.clone(), target: point.xy.clone(), delta: [0, 0, 0],
     }
     this.down = null
+    this.motion.stop()
     this.controls.enabled = false
     this.stage.setPointerCapture(event.pointerId)
     this.stage.classList.add('uv-drag')
@@ -366,7 +372,7 @@ export class Viewport {
     drag.target.set(drag.start.x + dx, drag.start.y + dy)
     drag.delta = drag.right.clone().multiplyScalar(dx).addScaledVector(drag.down, dy).toArray()
     if (end) this.endDrag('end')
-    else drag.callback(drag.delta, 'move')
+    else drag.pending = true
     this.requestRender(false)
   }
 
@@ -380,6 +386,7 @@ export class Viewport {
     this.stage.classList.remove('uv-drag')
     this.setHot(false)
     drag.callback(phase === 'cancel' ? [0, 0, 0] : drag.delta, phase)
+    if (phase === 'end' && drag.target.distanceTo(drag.start) > 1) this.follow = false
     if (this.follow) this.fit()
     this.requestRender()
   }
@@ -416,7 +423,7 @@ export class Viewport {
     }
     this.ready = result.loaded > 0
     this.updateParts()
-    this.setView('home')
+    this.setView('home', true)
     return result
   }
 
@@ -425,7 +432,7 @@ export class Viewport {
     if (reset) this.endDrag('cancel')
     this.pose = pose && { chain: [], base: Object.keys(pose.frames)[0], ...pose }
     this.updateParts()
-    if (reset) this.setView('home')
+    if (reset) this.setView('home', true)
     else if (this.follow) this.fit()
     this.requestRender()
   }
@@ -512,20 +519,19 @@ export class Viewport {
     if (!valid(state.position) || !valid(state.target)) return
     this.view = state.view
     this.follow = false
-    this.controls.target.fromArray(state.target)
-    this.camera.position.fromArray(state.position)
-    this.controls.update()
-    this.requestRender()
+    const target = vec().fromArray(state.target)
+    const direction = vec().fromArray(state.position).sub(target)
+    this.motion.move(direction, direction.length(), target)
   }
 
-  setView(view) {
+  setView(view, immediate = false) {
     this.view = Object.hasOwn(views, view) ? view : 'home'
     this.follow = true
-    this.fit()
+    this.fit(immediate)
     this.requestRender()
   }
 
-  fit() {
+  fit(immediate = false) {
     if (this.drag || !this.pose || !Object.keys(this.pose.frames).length || !this.width || !this.height) return
     const direction = views[this.view]
     const right = vec().crossVectors(this.camera.up, direction).normalize()
@@ -561,15 +567,12 @@ export class Viewport {
     const height = Math.max(span * .63, reach.y * 1.60, reach.x * 1.81 / aspect,
       extent.y * 1.19, extent.x * 1.21 / aspect)
     const distance = height / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)))
-    this.controls.target.copy(target)
-    this.camera.position.copy(target).addScaledVector(direction, distance)
     this.camera.near = span * .001
     this.camera.far = span * 140
     this.controls.minDistance = span * .2
     this.controls.maxDistance = span * 100
     this.camera.updateProjectionMatrix()
-    this.controls.update()
-    this.camera.updateMatrixWorld()
+    this.motion.move(direction, distance, target, immediate)
     if (!this.lighting) return
     this.renderer.shadowMap.needsUpdate = true
     const { ground, grid, key, contact } = this.lighting
@@ -594,26 +597,38 @@ export class Viewport {
   }
 
   resize() {
+    const initial = !this.width || !this.height
     const w = this.width = this.stage.clientWidth
     const h = this.height = this.stage.clientHeight
-    if (!w || !h) return
+    if (!w || !h) return this.suspend()
     const dpr = clamp(devicePixelRatio || 1, 1.5, 2)
-    this.renderer?.setPixelRatio(dpr)
-    this.renderer?.setSize(w, h, false)
+    this.renderer?.setDrawingBufferSize(w, h, dpr)
     this.overlay.width = w * dpr
     this.overlay.height = h * dpr
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     this.camera.setViewOffset(w, h, 0, -h * .02, w, h)
-    if (this.follow) this.fit()
+    if (this.follow) this.fit(initial || !this.motion.flight)
+    else if (this.motion.zoom) this.motion.stop()
     this.requestRender()
+  }
+
+  suspend() {
+    cancelAnimationFrame(this.raf)
+    this.raf = this.lastFrame = 0
+    if (this.motion.active) this.motion.stop()
   }
 
   requestRender(sceneChanged = true) {
     this.sceneDirty ||= sceneChanged
-    if (this.raf || this.disposed) return
-    this.raf = requestAnimationFrame(() => {
-      this.raf = 0
-      if (!this.width || !this.height) return
+    if (this.raf || this.disposed || document.hidden || !this.width || !this.height) return
+    this.raf = requestAnimationFrame(time => {
+      const seconds = this.lastFrame ? clamp((time - this.lastFrame) / 1000, .001, .04) : 1 / 60
+      this.lastFrame = time
+      if (this.drag?.pending) {
+        this.drag.pending = false
+        this.drag.callback(this.drag.delta, 'move')
+      }
+      if (this.motion.update(seconds, this.height)) this.sceneDirty = true
       this.camera.updateMatrixWorld()
       this.dark = document.documentElement.dataset.theme === 'dark'
       const canRender = this.renderer && !this.contextLost
@@ -624,7 +639,8 @@ export class Viewport {
         this.lighting.contact.visible = this.ready && this.mode !== 'skeleton'
         this.renderer.render(this.scene, this.camera)
       }
-      this.alert.textContent = canRender ? '' : '三维加速不可用，当前为骨架预览'
+      const alert = canRender ? '' : '三维加速不可用，当前为骨架预览'
+      if (this.alert.textContent !== alert) this.alert.textContent = alert
       this.ctx.clearRect(0, 0, this.width, this.height)
       this.drawCompass()
       this.points = this.pose ? this.markers() : []
@@ -634,6 +650,9 @@ export class Viewport {
         if (this.ready && this.mode !== 'skeleton' && canRender) this.drawMissing()
       }
       this.drawTags()
+      this.raf = 0
+      if (this.motion.active) this.requestRender(false)
+      else this.lastFrame = 0
     })
   }
 
@@ -831,20 +850,21 @@ export class Viewport {
         tags[i] = tag
         if (joint) {
           tag.type = 'button'
-          tag.addEventListener('pointerdown', e => e.stopPropagation())
-          tag.addEventListener('click', () => this.onSelect(i))
+          // 指针在编号上也能开始旋转，键盘激活仍直接选中关节
+          tag.addEventListener('click', e => { if (!e.detail) this.onSelect(i) })
         }
         this.stage.append(tag)
       }
       const active = !!joint && this.selected === i
-      tag.hidden = !this.layers.labels || (joint ? !active && !this.layers.joints : !this.layers.tool)
+      const hidden = !this.layers.labels || (joint ? !active && !this.layers.joints : !this.layers.tool)
         || xy.x < 0 || xy.y < 0 || xy.x > width || xy.y > height
-      if (tag.hidden) return
-      tag.textContent = text
-      tag.title = joint?.name || name
+      if (tag.hidden !== hidden) tag.hidden = hidden
+      if (hidden) return
+      if (tag.textContent !== text) tag.textContent = text
+      if (tag.title !== (joint?.name || name)) tag.title = joint?.name || name
       let { x, y } = xy
       if (joint) {
-        tag.setAttribute('aria-pressed', String(active))
+        if (tag.ariaPressed !== String(active)) tag.ariaPressed = String(active)
         const label = this.jointLabel(xy, occupied)
         occupied.push(label)
         x = label.x
@@ -869,8 +889,7 @@ export class Viewport {
         if (primary) this.dot(xy, ink + '1a', 13, 1.3, ink)
         this.dot(xy, ink, primary ? 6 : 4, 2)
       }
-      tag.style.left = x + 'px'
-      tag.style.top = y + 'px'
+      tag.style.translate = `${x}px ${y}px`
     })
   }
 
@@ -883,7 +902,8 @@ export class Viewport {
     this.themeObserver.disconnect()
     this.ghost.clear()
     this.ghostMaterial.dispose()
-    this.controls.dispose()
+    document.removeEventListener('visibilitychange', this.visibilityChanged)
+    this.motion.dispose()
     this.lighting?.environment.dispose()
     release(this.scene)
     this.renderer?.dispose()
